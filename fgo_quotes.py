@@ -1477,7 +1477,7 @@ def voice_lines_for_servant(
 # Built-in auto-translator (uses 3-Layer Dynamic Glossary — zero hardcoding)
 # ---------------------------------------------------------------------------
 
-_RE_QUOTE_LINE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
+_RE_QUOTE_LINE = re.compile(r"^\[([^\]]+)\](?:\s*\[(\d+|offscreen)\])?\s*(.*)$")
 _RE_DEBUG_SUFFIX = re.compile(r"(\s+\[chara_id:[^\]]*\](?:\s+\[[^\]]*\])*)$")
 _RE_VOICE_HEADER = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)\s+-\s+(.+?)(\s+\(Stage\s+\d+(?:-\d+)?\)|\s+\(form\s+\d+\))?$")
 _MASTER_TOKEN = "XMASTERX"
@@ -1646,7 +1646,7 @@ def translate_lines_list(
     except Exception:  # noqa: BLE001
         trans_cache = {}
 
-    parsed_rows: List[Tuple[str, str, str, str]] = []
+    parsed_rows: List[Tuple[str, str, str, str, str]] = []
     unique_texts: List[str] = []
     seen_unique: Set[str] = set()
     unique_speakers: List[str] = []
@@ -1667,30 +1667,30 @@ def translate_lines_list(
     for line in raw_lines:
         stripped = line.strip()
         if not stripped:
-            parsed_rows.append(("raw", "", line, ""))
+            parsed_rows.append(("raw", "", "", line, ""))
             continue
         if stripped.startswith("## "):
             header_body = stripped[3:].strip()
             if not header_body:
-                parsed_rows.append(("raw", "", line, ""))
+                parsed_rows.append(("raw", "", "", line, ""))
                 continue
             vm = _RE_VOICE_HEADER.match(header_body)
             if vm:
                 vtype, vname, vsuffix = vm.group(1), vm.group(2).strip(), vm.group(3) or ""
-                parsed_rows.append(("voice_header", vtype, vname, vsuffix))
+                parsed_rows.append(("voice_header", vtype, "", vname, vsuffix))
                 queue_speaker(vname)
             elif " — " in header_body:
                 war_part, quest_part = header_body.split(" — ", 1)
                 war_part, quest_part = war_part.strip(), quest_part.strip()
-                parsed_rows.append(("chapter_split", war_part, quest_part, header_body))
+                parsed_rows.append(("chapter_split", war_part, "", quest_part, header_body))
                 queue_text(war_part)
                 queue_text(quest_part)
             else:
-                parsed_rows.append(("chapter_header", "", header_body, ""))
+                parsed_rows.append(("chapter_header", "", "", header_body, ""))
                 queue_text(header_body)
             continue
         if stripped.startswith("#"):
-            parsed_rows.append(("raw", "", line, ""))
+            parsed_rows.append(("raw", "", "", line, ""))
             continue
 
         debug_suffix = ""
@@ -1702,14 +1702,14 @@ def translate_lines_list(
 
         m = _RE_QUOTE_LINE.match(work_line)
         if m:
-            spk, body = m.group(1), m.group(2)
-            parsed_rows.append(("quote", spk, body, debug_suffix))
+            spk, spk_id, body = m.group(1), (m.group(2) or ""), m.group(3)
+            parsed_rows.append(("quote", spk, spk_id, body, debug_suffix))
             if translate_speakers:
                 queue_speaker(spk)
             if body:
                 queue_text(body)
         else:
-            parsed_rows.append(("text", "", work_line, debug_suffix))
+            parsed_rows.append(("text", "", "", work_line, debug_suffix))
             queue_text(stripped)
 
     to_translate: List[str] = []
@@ -1797,7 +1797,7 @@ def translate_lines_list(
         return trans_cache.get(spk, spk)
 
     out_lines: List[str] = []
-    for kind, spk, body, extra in parsed_rows:
+    for kind, spk, spk_id, body, extra in parsed_rows:
         if kind == "raw":
             out_lines.append(body)
         elif kind == "voice_header":
@@ -1820,12 +1820,13 @@ def translate_lines_list(
         elif kind == "quote":
             tr_spk = resolve_speaker(spk) if translate_speakers else spk
             tr_body = trans_cache.get(body, body) if body else ""
+            id_tag = f" [{spk_id}]" if spk_id else ""
             if bilingual:
-                out_lines.append(f"[{spk}] {body}{extra}")
-                out_lines.append(f"[{tr_spk}] {tr_body}")
+                out_lines.append(f"[{spk}]{id_tag} {body}{extra}")
+                out_lines.append(f"[{tr_spk}]{id_tag} {tr_body}")
                 out_lines.append("")
             else:
-                out_lines.append(f"[{tr_spk}] {tr_body}{extra}")
+                out_lines.append(f"[{tr_spk}]{id_tag} {tr_body}{extra}")
         else:
             tr_body = trans_cache.get(body.strip(), body)
             if bilingual:
@@ -1931,7 +1932,7 @@ def classify_line(entry, allowed_ids, excluded_ids, aliases, excluded_names, cas
 PROFILE_KEYS = (
     "servant_ids", "chara_ids", "exclude_chara_ids", "exclude_names", "aliases",
     "voice_myroom", "voice_battle", "voice_lines", "voice_form",
-    "include_offscreen", "include_source", "promote_same_script",
+    "include_offscreen", "include_source", "include_chara_id", "promote_same_script",
     "include_jp_catchup", "group_by_chapter", "deduplicate",
     "story_figures", "label", "notes",
 )
@@ -2038,6 +2039,7 @@ class ExtractionConfig:
     review_out: Optional[str] = None
     report: Optional[str] = None
     include_source: bool = False
+    include_chara_id: bool = False
 
 
 def profile_from_config(config: ExtractionConfig, records: List[dict]) -> dict:
@@ -2056,6 +2058,7 @@ def profile_from_config(config: ExtractionConfig, records: List[dict]) -> dict:
         "voice_form": str(config.voice_form or ""),
         "include_offscreen": bool(config.include_offscreen),
         "include_source": bool(config.include_source),
+        "include_chara_id": bool(config.include_chara_id),
         "promote_same_script": bool(config.promote_same_script),
         "include_jp_catchup": bool(config.include_jp_catchup),
         "group_by_chapter": bool(config.group_by_chapter),
@@ -2100,6 +2103,8 @@ def apply_profile_to_args(args, profile: dict) -> None:
         args.include_offscreen = bool(profile["include_offscreen"])
     if not args.include_source and profile.get("include_source"):
         args.include_source = True
+    if not args.include_chara_id and profile.get("include_chara_id"):
+        args.include_chara_id = True
 
 
 def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
@@ -2505,8 +2510,23 @@ def _extract_single_region(
         review = kept
     confirmed.sort(key=lambda item: (item[0], item[1].index))
 
-    def render(url: str, entry: DialogueLine, extra: str = "") -> str:
-        line = f"[{entry.speaker}] {entry.text}"
+    def speaker_chara_id(entry: DialogueLine, reason: str = "") -> str:
+        if not entry.chara_id:
+            return "offscreen"
+        if reason.startswith("offscreen") or "speaker is probably off screen" in reason:
+            return "offscreen"
+        if reason == "promoted" and entry.chara_id not in allowed_ids:
+            return "offscreen"
+        if not figure_mode and entry.confidence == "talk":
+            bkey = normalize_name(entry.binding_name, case_sensitive)
+            skey = normalize_name(entry.speaker, case_sensitive)
+            if not names_compatible(bkey, skey):
+                return "offscreen"
+        return entry.chara_id
+
+    def render(url: str, entry: DialogueLine, extra: str = "", reason: str = "") -> str:
+        id_tag = f" [{speaker_chara_id(entry, reason)}]" if config.include_chara_id else ""
+        line = f"[{entry.speaker}]{id_tag} {entry.text}"
         if config.include_source or extra:
             line += f" [chara_id: {entry.chara_id or 'none'}]"
         if extra:
@@ -2519,7 +2539,7 @@ def _extract_single_region(
     last_chapter: Optional[str] = None
     dedup_skipped = 0
 
-    for u, e, _r in confirmed:
+    for u, e, r in confirmed:
         if config.deduplicate:
             sig = (e.speaker, e.text)
             if sig in seen_dedup:
@@ -2534,17 +2554,17 @@ def _extract_single_region(
                     confirmed_lines.append("")
                 confirmed_lines.append(f"## {chap}")
                 last_chapter = chap
-        confirmed_lines.append(render(u, e))
+        confirmed_lines.append(render(u, e, reason=r))
 
     confirmed_scripts = {url for url, _, _ in confirmed}
     if config.include_source:
         review_lines = [
-            render(u, e, r + ("; same script has confirmed lines" if u in confirmed_scripts else ""))
+            render(u, e, r + ("; same script has confirmed lines" if u in confirmed_scripts else ""), reason=r)
             for u, e, r in review
         ]
     else:
-        review_lines = [f"[{e.speaker}] {e.text}" for u, e, r in review]
-    rejected_lines = [render(u, e, "other figure: " + r) for u, e, r in rejected]
+        review_lines = [render(u, e, reason=r) for u, e, r in review]
+    rejected_lines = [render(u, e, "other figure: " + r, reason=r) for u, e, r in rejected]
 
     def names_for(fid: str, limit: int = 8) -> str:
         return ", ".join(
@@ -2882,6 +2902,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--review-out")
     parser.add_argument("--report")
     parser.add_argument("--include-source", action="store_true")
+    parser.add_argument("--include-chara-id", action="store_true", help="Include character/figure ID in brackets next to speaker name: [Name] [ID] quote")
     parser.add_argument("--no-source", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--refresh-metadata", action="store_true")
     parser.add_argument("--offline", action="store_true", help="Use local cache only (never contact Atlas Academy).")
@@ -2969,6 +2990,7 @@ def main(argv=None):
         review_out=args.review_out,
         report=args.report,
         include_source=args.include_source,
+        include_chara_id=args.include_chara_id,
     )
 
     try:

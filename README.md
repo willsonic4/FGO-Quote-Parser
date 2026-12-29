@@ -16,7 +16,7 @@ A local, point-and-click browser app and v2 extraction engine for pulling Fate/G
   - Translates dialogue, speaker names, and `## ` story chapter/event & voice section headers automatically.
   - API keys are stored **strictly in your browser's `localStorage`** and never written to disk or committed to Git.
 - **3-Layer Dynamic Glossary (`4. Glossary` tab)** — Automatically maps JP speaker names using cached Servant records and cross-region Figure IDs, plus custom overrides saved to `glossary.json` (which always take highest priority).
-- **Formatting & Batch Tools** — Optional **Group by Story Chapter / Event** headers, **Remove duplicate lines**, reusable JSON profiles in `profiles/` (with `* Unsaved` change tracking), and sequential **Batch Run** for updating multiple characters at once.
+- **Formatting & Batch Tools** — Optional **Group by Story Chapter / Event** headers, **Remove duplicate lines**, **Include character ID next to speaker name** (`[Name] [ID] quote`, or `--include-chara-id` in CLI), reusable JSON profiles in `profiles/` (with `* Unsaved` change tracking), and sequential **Batch Run** for updating multiple characters at once.
 - **Upgraded Quote Reader, Exports & Report Inspector (`3. Read & Search Files` tab)** — Paginated **Rich Reader** with highlighted `## ` chapter headers, a **Chapter / Event jump dropdown**, clickable **`[Speaker]` pills** that jump straight to `4. Glossary` to add overrides, **Raw Text** toggle, one-click **Translate This File**, browser-side export to **JSON / CSV / Markdown**, and inline **+ Force ID** / **+ Exclude** buttons inside `_report.txt`.
 - **Smart Activity Log & Non-Blocking Atlas Update Banner** — Color-coded activity log with **Copy**, auto-scroll pause when scrolled up, and automatic Atlas Academy `/info` update checks (automatically skipped in Offline mode).
 
@@ -67,7 +67,7 @@ python fgo_quotes_web.py
 All features are accessible from the browser app, and `fgo_quotes.py` also supports command-line runs:
 
 ```bash
-python fgo_quotes.py --region NA --servant-id 302000 --group-chapters --deduplicate --out output/altria_lancer_NA.txt
+python fgo_quotes.py --region NA --servant-id 302000 --group-chapters --deduplicate --include-chara-id --out output/altria_lancer_NA.txt
 python fgo_quotes.py --region NA --profile olga --jp-catchup --out output/olga_NA.txt
 python fgo_quotes.py --region NA --profile olga --offline --out output/olga_NA.txt
 ```

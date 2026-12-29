@@ -549,6 +549,7 @@ function getProfileSnapshotSig() {
     voice_form: (document.getElementById('voice_form')?.value || '').trim(),
     include_offscreen: !!document.getElementById('include_offscreen')?.checked,
     include_source: !!document.getElementById('include_source')?.checked,
+    include_chara_id: !!document.getElementById('include_chara_id')?.checked,
     promote_same_script: !!document.getElementById('promote')?.checked,
     group_by_chapter: !!document.getElementById('group_by_chapter')?.checked,
     deduplicate: !!document.getElementById('deduplicate')?.checked,
@@ -598,6 +599,7 @@ async function loadProfile() {
     }
     document.getElementById('include_offscreen').checked = p.include_offscreen !== undefined ? !!p.include_offscreen : true;
     document.getElementById('include_source').checked = !!p.include_source;
+    document.getElementById('include_chara_id').checked = !!p.include_chara_id;
     document.getElementById('promote').checked = !!p.promote_same_script;
     document.getElementById('group_by_chapter').checked = !!p.group_by_chapter;
     document.getElementById('deduplicate').checked = !!p.deduplicate;
@@ -624,6 +626,7 @@ function newProfile() {
   document.getElementById('voice_battle').checked = true;
   document.getElementById('include_offscreen').checked = true;
   document.getElementById('include_source').checked = false;
+  document.getElementById('include_chara_id').checked = false;
   document.getElementById('promote').checked = false;
   document.getElementById('group_by_chapter').checked = false;
   document.getElementById('deduplicate').checked = false;
@@ -661,6 +664,7 @@ async function saveProfile() {
     voice_form: document.getElementById('voice_form').value.trim(),
     include_offscreen: document.getElementById('include_offscreen').checked,
     include_source: document.getElementById('include_source').checked,
+    include_chara_id: document.getElementById('include_chara_id').checked,
     promote_same_script: document.getElementById('promote').checked,
     group_by_chapter: document.getElementById('group_by_chapter').checked,
     deduplicate: document.getElementById('deduplicate').checked,
@@ -727,6 +731,7 @@ async function runExtraction() {
       include_jp_catchup: document.getElementById('include_jp_catchup').checked,
       ...tr,
       include_source: document.getElementById('include_source').checked,
+      include_chara_id: document.getElementById('include_chara_id').checked,
       out_file: document.getElementById('out_file').value,
     });
     document.getElementById('out_file').value = res.out;
@@ -904,11 +909,11 @@ function parseQuoteLine(line) {
     debug = dm[1].trim();
     work = work.slice(0, dm.index);
   }
-  const qm = work.match(/^\[([^\]]+)\]\s*(.*)$/);
+  const qm = work.match(/^\[([^\]]+)\](?:\s*\[(\d+|offscreen)\])?\s*(.*)$/);
   if (qm) {
-    return { kind: 'quote', speaker: qm[1], text: qm[2], debug };
+    return { kind: 'quote', speaker: qm[1], speakerId: qm[2] || '', text: qm[3], debug };
   }
-  return { kind: 'plain', speaker: '', text: work, debug };
+  return { kind: 'plain', speaker: '', speakerId: '', text: work, debug };
 }
 
 function openSpeakerInGlossary(speaker) {
@@ -1055,7 +1060,10 @@ function renderViewer() {
     }
     const parsed = parseQuoteLine(line);
     if (parsed.kind === 'quote') {
-      return `<div class="rich-quote"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button><span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
+      const idPill = parsed.speakerId
+        ? `<button type="button" class="speaker-id-pill${parsed.speakerId === 'offscreen' ? ' offscreen' : ''}" data-chara-id="${esc(parsed.speakerId)}" title="Character/Figure ID: ${esc(parsed.speakerId)} (click to copy)">[${esc(parsed.speakerId)}]</button>`
+        : '';
+      return `<div class="rich-quote"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
     }
     return `<div class="rich-plain">${esc(line)}</div>`;
   });
@@ -1093,6 +1101,7 @@ function exportViewer(fmt) {
       line: idx + 1,
       chapter: currentChapter,
       speaker: parsed.speaker,
+      ...(parsed.speakerId ? { character_id: parsed.speakerId } : {}),
       text: parsed.text,
       ...(parsed.debug ? { source: parsed.debug } : {}),
     });
@@ -1107,8 +1116,14 @@ function exportViewer(fmt) {
     mime = 'application/json;charset=utf-8';
   } else if (fmt === 'csv') {
     const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const rows = ['chapter,speaker,text'];
-    records.forEach(r => rows.push([csvCell(r.chapter), csvCell(r.speaker), csvCell(r.text)].join(',')));
+    const hasIds = records.some(r => !!r.character_id);
+    const rows = [hasIds ? 'chapter,speaker,character_id,text' : 'chapter,speaker,text'];
+    records.forEach(r => {
+      const cols = hasIds
+        ? [csvCell(r.chapter), csvCell(r.speaker), csvCell(r.character_id || ''), csvCell(r.text)]
+        : [csvCell(r.chapter), csvCell(r.speaker), csvCell(r.text)];
+      rows.push(cols.join(','));
+    });
     content = '\uFEFF' + rows.join('\r\n') + '\r\n';
     mime = 'text/csv;charset=utf-8';
   } else if (fmt === 'md') {
@@ -1119,7 +1134,9 @@ function exportViewer(fmt) {
         md.push('', `## ${r.chapter}`, '');
         lastChap = r.chapter;
       }
-      if (r.speaker) {
+      if (r.speaker && r.character_id) {
+        md.push(`- **${r.speaker}** \`[${r.character_id}]\`: ${r.text}`);
+      } else if (r.speaker) {
         md.push(`- **${r.speaker}:** ${r.text}`);
       } else {
         md.push(`- ${r.text}`);
@@ -1519,6 +1536,12 @@ function bindInteractiveListeners() {
       const pill = ev.target.closest('.speaker-pill');
       if (pill && pill.dataset.speaker) {
         openSpeakerInGlossary(pill.dataset.speaker);
+        return;
+      }
+      const idPill = ev.target.closest('.speaker-id-pill');
+      if (idPill && idPill.dataset.charaId) {
+        navigator.clipboard.writeText(idPill.dataset.charaId);
+        toast(`Copied ID '${idPill.dataset.charaId}' to clipboard.`);
       }
     });
   }
@@ -1531,7 +1554,7 @@ function bindInteractiveListeners() {
     const el = document.getElementById(id);
     if (el) el.addEventListener('input', updateUnsavedIndicator);
   });
-  ['voice_myroom', 'voice_battle', 'include_offscreen', 'include_source', 'promote', 'group_by_chapter', 'deduplicate'].forEach(id => {
+  ['voice_myroom', 'voice_battle', 'include_offscreen', 'include_source', 'include_chara_id', 'promote', 'group_by_chapter', 'deduplicate'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.addEventListener('change', updateUnsavedIndicator);
   });

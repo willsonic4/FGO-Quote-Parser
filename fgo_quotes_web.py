@@ -681,6 +681,7 @@ class Handler(BaseHTTPRequestHandler):
                 translate_bilingual=bool(body.get("translate_bilingual", False)),
                 out=out,
                 include_source=bool(body.get("include_source", False)),
+                include_chara_id=bool(body.get("include_chara_id", False)),
             )
 
             save_settings(region, cache_dir, out, offline)
@@ -778,6 +779,7 @@ class Handler(BaseHTTPRequestHandler):
                             translate_bilingual=tr_bilingual,
                             out=out_p,
                             include_source=bool(prof.get("include_source", False)),
+                            include_chara_id=bool(prof.get("include_chara_id", False)),
                         )
                         STATE.append_log(f"[batch {idx}/{total_p}] Running '{prof_name}' -> {out_p}")
                         try:
