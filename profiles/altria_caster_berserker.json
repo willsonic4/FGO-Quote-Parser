@@ -1,0 +1,15 @@
+{
+  "servant_ids": [
+    "704700",
+    "504500"
+  ],
+  "exclude_names": [
+    "Mash",
+    "AAA",
+    "マシュ",
+    "キリエライト"
+  ],
+  "include_offscreen": true,
+  "promote_same_script": true,
+  "label": "アルトリア・キャスター (berserker) + アルトリア・キャスター (caster)"
+}

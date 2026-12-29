@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FGO Quote Parser</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>FGO Quote Parser</span>
+    <span class="pill" id="header-status">Ready</span>
+  </div>
+  <div class="tabs">
+    <button class="tab active" data-tab="extract" onclick="switchTab('extract', this)">1. Extract</button>
+    <button class="tab" data-tab="translate" onclick="switchTab('translate', this)">2. Translate</button>
+    <button class="tab" data-tab="viewer" onclick="switchTab('viewer', this)">3. Read &amp; Search Files</button>
+    <button class="tab" data-tab="glossary" onclick="switchTab('glossary', this)">4. Glossary</button>
+  </div>
+  <button class="small" onclick="quitApp()" title="Stop the local server">Quit</button>
+</header>
+
+<main>
+  <!-- Non-blocking Atlas Academy Update Banner -->
+  <div id="update-banner" class="update-banner hidden">
+    <span id="update-banner-text"></span>
+    <div class="update-banner-actions">
+      <button class="small primary" onclick="enableRefreshFromBanner()">Enable Re-download Metadata</button>
+      <button class="small" onclick="dismissUpdateBanner()">Dismiss</button>
+    </div>
+  </div>
+
+  <!-- Top global bar -->
+  <div class="panel">
+    <div class="row">
+      <label class="field" style="max-width:110px">Region
+        <select id="region" onchange="onRegionChange()"></select>
+      </label>
+      <label class="field">Cache folder
+        <input type="text" id="cache_dir" />
+      </label>
+      <label class="check top-check" id="refresh-wrap">
+        <input type="checkbox" id="refresh" /> Re-download metadata
+      </label>
+      <label class="check top-check offline-check" title="Use local cache only and never contact Atlas Academy or remote translators">
+        <input type="checkbox" id="offline_mode" onchange="onOfflineToggle()" /> Offline mode (cache only)
+      </label>
+      <button style="margin-top:14px" onclick="openCacheModal()">Cache Info</button>
+      <button style="margin-top:14px" onclick="openPath('output_dir')">Open Output Folder</button>
+    </div>
+  </div>
+
+  <!-- TAB 1: EXTRACT -->
+  <section id="tab-extract">
+    <div class="grid-2">
+      <!-- Left: Search + Selection -->
+      <div>
+        <div class="panel">
+          <h3>
+            <span>Find Characters</span>
+            <span class="hint" id="search-msg">Search servants or NPC figure IDs (works across languages)</span>
+          </h3>
+          <div class="subtabs">
+            <button class="subtab active" id="sub-servants" onclick="setSearchMode('servants')">Find Servant</button>
+            <button class="subtab" id="sub-figures" onclick="setSearchMode('figures')">Find NPC / Figure ID</button>
+          </div>
+          <div class="row">
+            <input type="text" id="search-q" placeholder="e.g. Morgan, Olga, 4000100..." onkeydown="if(event.key==='Enter') doSearch()" />
+            <button class="primary" onclick="doSearch()">Search</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead id="search-head"></thead>
+              <tbody id="search-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>
+            <span>Selected Servants (merged into one run)</span>
+            <button class="small" onclick="clearSelected()">Clear all</button>
+          </h3>
+          <div class="chips" id="selected-chips"></div>
+          <div class="hint" style="margin-top:6px">
+            Tip: In <b>Find NPC / Figure ID</b>, you can search in English even when Region is <b>JP</b> (cross-references cached regions + auto-translates your search term).
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Options + Profiles + Run -->
+      <div>
+        <div class="panel">
+          <h3>Options</h3>
+          <label class="check"><input type="checkbox" id="voice_myroom" checked /> Include My Room voice lines (Bond, conversations, level-up)</label>
+          <label class="check"><input type="checkbox" id="voice_battle" checked /> Include Battle voice lines (Attacks, skills, Noble Phantasms)</label>
+          <label class="check"><input type="checkbox" id="include_offscreen" checked /> Include off-screen dialogue (quotes without on-screen sprite)</label>
+          <label class="check"><input type="checkbox" id="promote" /> Promote uncertain lines from scripts with confirmed lines</label>
+          <label class="check"><input type="checkbox" id="group_by_chapter" /> Group by Story Chapter / Event</label>
+          <label class="check"><input type="checkbox" id="deduplicate" /> Remove duplicate lines</label>
+          <label class="check"><input type="checkbox" id="include_source" /> Include source tags in output files (for debugging)</label>
+
+          <div class="catchup-box" id="catchup-wrap">
+            <label class="check" style="margin:0;font-weight:600">
+              <input type="checkbox" id="include_jp_catchup" onchange="onCatchupToggle()" />
+              <span id="catchup-label">Merge JP-only scripts (auto-translated to English)</span>
+            </label>
+            <div class="hint" style="margin-top:4px">
+              Keeps all official <b id="catchup-reg">NA</b> lines as your base, then appends &amp; translates only newer JP scripts not yet released on this server. Uses the engine/keys from the <b>Translate</b> tab.
+            </div>
+          </div>
+
+          <div class="row" style="margin-top:8px">
+            <span class="hint" style="min-width:115px">Story-only figures:</span>
+            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="auto" checked /> auto</label>
+            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="all" /> all</label>
+            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="none" /> none</label>
+          </div>
+
+          <div class="row" style="margin-top:8px">
+            <label class="field">Voice form filter <input type="text" id="voice_form" placeholder="e.g. Morgan, Stage 3, or 2" /></label>
+            <label class="field">Force figure IDs <input type="text" id="force_ids" placeholder="e.g. 98005000 1098334800" /></label>
+          </div>
+          <div class="row">
+            <label class="field">Exclude figure IDs <input type="text" id="exclude_ids" placeholder="space or comma separated" /></label>
+            <label class="field">Exclude names <input type="text" id="exclude_names" placeholder="e.g. Summer Lion King, Aesc" /></label>
+          </div>
+          <div class="row">
+            <label class="field">Extra aliases (comma separated) <input type="text" id="aliases" placeholder="e.g. オルガマリー, 所長" /></label>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>
+            <span>Profiles</span>
+            <span id="profile-unsaved-hint" class="badge-unsaved hidden">* Unsaved changes</span>
+          </h3>
+          <div class="row">
+            <select id="profile-select" style="flex:1"></select>
+            <button onclick="loadProfile()">Load</button>
+            <button id="btn-profile-save" onclick="saveProfile()">Save</button>
+            <button onclick="newProfile()">+ New</button>
+            <button class="danger" onclick="deleteProfile()">Delete</button>
+            <button onclick="openPath('profiles_dir')">Folder</button>
+          </div>
+
+          <details class="batch-box" id="batch-details">
+            <summary>Batch Run Saved Profiles</summary>
+            <div class="hint" style="margin-top:4px">Run multiple saved profiles sequentially using the active Region and Translate tab settings.</div>
+            <div class="batch-list" id="batch-list"></div>
+            <div class="row">
+              <button class="small" onclick="selectAllBatch(true)">Select All</button>
+              <button class="small" onclick="selectAllBatch(false)">Clear</button>
+              <button class="primary small" id="btn-batch-run" onclick="runBatch()">▶ Batch Run Selected</button>
+            </div>
+          </details>
+        </div>
+
+        <div class="panel">
+          <h3>Output &amp; Run</h3>
+          <div class="row">
+            <input type="text" id="out_file" placeholder="output/character_NA.txt" />
+          </div>
+          <div class="row">
+            <button class="primary" id="btn-run" onclick="runExtraction()">▶ Run Extraction</button>
+            <button class="danger" id="btn-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
+            <button onclick="viewSibling('')">Quotes</button>
+            <button onclick="viewSibling('_review')">Review</button>
+            <button onclick="viewSibling('_report')">Report</button>
+            <button onclick="viewSibling('_voices')">Voices</button>
+          </div>
+          <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
+          <div class="hint" id="progress-text">Ready.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: TRANSLATE -->
+  <section id="tab-translate" class="hidden">
+    <div class="panel">
+      <h3>Auto-Translate Extracted File (Also Configures JP Catch-Up Engine)</h3>
+      <div class="row">
+        <label class="field">File to translate (from output/)
+          <select id="tr-file"></select>
+        </label>
+        <label class="field" style="max-width:200px">Target Language
+          <select id="tr-lang"></select>
+        </label>
+        <label class="field" style="max-width:260px">Translation Engine
+          <select id="tr-engine" onchange="onEngineChange()">
+            <option value="google">Google Translate (Free — no API key)</option>
+            <option value="deepl">DeepL API (Free Developer 1M chars / Pro)</option>
+            <option value="llm">Local AI / OpenAI-Compatible (Ollama, LM Studio)</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="tr-deepl-box" class="row hidden">
+        <label class="field">DeepL API Key (stored only in your browser, never committed to GitHub)
+          <input type="password" id="tr-deepl-key" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx" oninput="localStorage.setItem('fgo_deepl_key', this.value)" />
+        </label>
+      </div>
+
+      <div id="tr-llm-box" class="row hidden">
+        <label class="field">Base URL
+          <input type="text" id="tr-llm-url" value="http://localhost:11434/v1" oninput="localStorage.setItem('fgo_llm_url', this.value)" />
+        </label>
+        <label class="field" style="max-width:220px">Model Name
+          <input type="text" id="tr-llm-model" value="llama3.1" oninput="localStorage.setItem('fgo_llm_model', this.value)" />
+        </label>
+        <label class="field" style="max-width:240px">API Key (optional for Ollama)
+          <input type="password" id="tr-llm-key" placeholder="optional" oninput="localStorage.setItem('fgo_llm_key', this.value)" />
+        </label>
+      </div>
+
+      <div class="row">
+        <label class="check" style="margin:0"><input type="checkbox" id="tr-speakers" checked /> Translate speaker names</label>
+        <label class="check" style="margin:0"><input type="checkbox" id="tr-bilingual" /> Bilingual output (keep original line above translation)</label>
+      </div>
+
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="btn-tr-run" onclick="runTranslate()">🌐 Start Translation</button>
+        <button class="danger" id="btn-tr-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
+        <button onclick="openLastTranslated()">Open Translated File</button>
+      </div>
+      <div class="progress-wrap"><div class="progress-bar" id="tr-progress-bar"></div></div>
+      <div class="hint" id="tr-progress-text">Translations are cached locally in .fgo_cache/translations/ so re-runs skip already-translated lines.</div>
+    </div>
+  </section>
+
+  <!-- TAB 3: VIEWER -->
+  <section id="tab-viewer" class="hidden">
+    <div class="panel">
+      <h3>
+        <span>Read &amp; Filter Output Files</span>
+        <span class="hint" id="viewer-meta">Select a file below</span>
+      </h3>
+      <div class="row">
+        <select id="viewer-select" style="flex:1;min-width:220px" onchange="loadViewerFile(this.value)"></select>
+        <select id="viewer-chapter" class="hidden" style="max-width:290px" onchange="jumpToViewerChapter(this.value)" title="Jump to a ## Chapter / Event section"></select>
+        <input type="text" id="viewer-filter" style="max-width:240px" placeholder="Filter lines..." oninput="onViewerFilterInput()" />
+      </div>
+      <div class="row viewer-toolbar">
+        <div class="seg-toggle" id="viewer-mode-toggle">
+          <button class="small active" id="btn-mode-rich" onclick="setViewerMode('rich')">Rich Reader</button>
+          <button class="small" id="btn-mode-raw" onclick="setViewerMode('raw')">Raw Text</button>
+        </div>
+        <button class="small primary" id="btn-viewer-translate" onclick="translateCurrentViewerFile()" title="Open this file in the Translate tab">🌐 Translate This File</button>
+        <div class="export-group">
+          <span class="hint">Export:</span>
+          <button class="small" onclick="exportViewer('json')">JSON</button>
+          <button class="small" onclick="exportViewer('csv')">CSV</button>
+          <button class="small" onclick="exportViewer('md')">Markdown</button>
+        </div>
+        <div class="viewer-right-actions">
+          <button class="small" onclick="copyViewer()">Copy</button>
+          <button class="small" onclick="openPath('viewer')">Open in Notepad</button>
+        </div>
+      </div>
+      <div id="report-bar" class="report-bar hidden">
+        <span>Interactive Report Inspector active — click <b>+ Force ID</b> or <b>+ Exclude</b> on any figure ID to update your Extract settings.</span>
+        <button class="small primary" onclick="switchTab('extract', document.querySelector('[data-tab=extract]'))">Go to Extract →</button>
+      </div>
+      <div id="rich-hint-bar" class="rich-hint-bar hidden">
+        <span>Tip: Click any <b>[Speaker]</b> pill to jump to <b>4. Glossary</b> and pre-fill a custom translation override.</span>
+        <span class="hint" id="rich-page-info"></span>
+      </div>
+      <pre class="viewer hidden" id="viewer-box"></pre>
+      <div class="rich-viewer" id="rich-viewer"></div>
+      <div class="report-viewer hidden" id="report-viewer"></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: GLOSSARY -->
+  <section id="tab-glossary" class="hidden">
+    <div class="panel">
+      <h3>
+        <span>3-Layer Translation Glossary</span>
+        <span class="hint" id="glossary-stats">Auto-built from cached Atlas Servant &amp; Cross-Region Figure IDs + custom glossary.json</span>
+      </h3>
+      <div class="row">
+        <label class="field" style="max-width:200px">Target Language
+          <select id="gl-lang" onchange="loadGlossary()"></select>
+        </label>
+        <label class="field">Search Terms
+          <input type="text" id="gl-search" placeholder="Filter by Japanese/source term, translation, or figure ID..." oninput="renderGlossaryTable()" />
+        </label>
+        <label class="field" style="max-width:170px">Source Filter
+          <select id="gl-origin" onchange="renderGlossaryTable()">
+            <option value="all">All layers</option>
+            <option value="custom">Custom overrides</option>
+            <option value="servant">Servants (auto)</option>
+            <option value="figure">Figures (auto)</option>
+          </select>
+        </label>
+        <button style="margin-top:16px" onclick="loadGlossary()">Refresh</button>
+        <button style="margin-top:16px" onclick="openPath('glossary_file')">Open glossary.json</button>
+      </div>
+
+      <div class="catchup-box" style="margin-top:10px">
+        <div class="hint" style="margin-bottom:6px"><b>Add or Override Custom Glossary Entry</b> (saved to <code>glossary.json</code>; always takes highest priority)</div>
+        <div class="row">
+          <label class="field">Source Term (e.g. アルトリア or オルガマリー)
+            <input type="text" id="gl-src" placeholder="Exact speaker or term" />
+          </label>
+          <label class="field">Preferred Translation (e.g. Artoria or Olga Marie)
+            <input type="text" id="gl-dst" placeholder="Target name" onkeydown="if(event.key==='Enter') addGlossaryEntry()" />
+          </label>
+          <label class="field" style="max-width:190px">Applies To
+            <select id="gl-scope">
+              <option value="lang">Selected target language</option>
+              <option value="*">All languages (*)</option>
+            </select>
+          </label>
+          <button class="primary" style="margin-top:16px" onclick="addGlossaryEntry()">+ Save Override</button>
+        </div>
+      </div>
+
+      <div class="table-wrap tall" style="margin-top:10px">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:34%">Source Term</th>
+              <th style="width:34%">Translation</th>
+              <th style="width:18%">Layer / Origin</th>
+              <th style="width:14%"></th>
+            </tr>
+          </thead>
+          <tbody id="gl-body"></tbody>
+        </table>
+      </div>
+      <div class="hint" id="gl-footer" style="margin-top:6px"></div>
+    </div>
+  </section>
+
+  <!-- Shared Log -->
+  <div class="panel">
+    <h3>
+      <span>Activity Log</span>
+      <div class="log-actions">
+        <button class="xs hidden" id="log-scroll-pill" onclick="resumeLogAutoScroll()" title="Jump to latest log line">↓ Auto-scroll paused</button>
+        <button class="small" onclick="copyLog()">Copy</button>
+        <button class="small" onclick="clearLog()">Clear</button>
+      </div>
+    </h3>
+    <div class="log" id="log-box"></div>
+  </div>
+</main>
+
+<!-- Cache Info Modal -->
+<div id="cache-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeCacheModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cache-modal-title">
+    <div class="modal-header">
+      <h3 id="cache-modal-title">Local Cache Info</h3>
+      <button class="small" onclick="closeCacheModal()">Close</button>
+    </div>
+    <div class="hint" id="cache-modal-path" style="margin-bottom:10px"></div>
+    <div id="cache-modal-body" class="modal-body">
+      <div class="hint">Loading cache stats...</div>
+    </div>
+    <div class="modal-footer">
+      <button class="danger" id="btn-clear-tr-cache" onclick="clearTranslationCache()">Clear Translation Cache</button>
+      <div class="modal-footer-right">
+        <button onclick="refreshCacheStats()">Refresh</button>
+        <button class="primary" onclick="closeCacheModal()">Done</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
+
+
+

@@ -1,0 +1,12 @@
+{
+  "servant_ids": [
+    "301300",
+    "602400"
+  ],
+  "exclude_names": [
+    "Cú Chulainn"
+  ],
+  "include_offscreen": true,
+  "promote_same_script": true,
+  "label": "Scáthach (lancer) + Scáthach (Assassin) (assassin)"
+}

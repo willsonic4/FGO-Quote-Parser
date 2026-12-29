@@ -1,0 +1,7 @@
+.fgo_cache/
+output/
+__pycache__/
+gui_settings.json
+*.pyc
+*.pdf
+

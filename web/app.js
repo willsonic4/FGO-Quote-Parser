@@ -1,0 +1,1593 @@
+const VIEWER_PAGE_SIZE = 400;
+const MAX_LOG_LINES = 600;
+
+const CLASS_DISPLAY_MAP = {
+  saber: 'Saber',
+  archer: 'Archer',
+  lancer: 'Lancer',
+  rider: 'Rider',
+  caster: 'Caster',
+  assassin: 'Assassin',
+  berserker: 'Berserker',
+  shielder: 'Shielder',
+  ruler: 'Ruler',
+  avenger: 'Avenger',
+  moonCancer: 'Moon Cancer',
+  alterEgo: 'Alter Ego',
+  foreigner: 'Foreigner',
+  pretender: 'Pretender',
+  beast: 'Beast',
+  beastI: 'Beast I',
+  beastII: 'Beast II',
+  beastIIIL: 'Beast III/L',
+  beastIIIR: 'Beast III/R',
+  beastIV: 'Beast IV',
+  beastEresh: 'Beast',
+  unBeast: 'Un-Beast',
+  grandCaster: 'Grand Caster',
+  all: 'All',
+  extra: 'Extra',
+};
+
+const S = {
+  searchMode: 'servants',
+  searchRows: [],
+  searchState: {
+    servants: { query: '', rows: [], message: 'Search servants by name, class, or ID.', region: '' },
+    figures: { query: '', rows: [], message: 'Search story/NPC figure IDs across cached regions.', region: '' },
+  },
+  selected: {},
+  logCursor: 0,
+  logLines: [],
+  logAutoScroll: true,
+  isRunning: false,
+  lastProgressLabel: 'Ready',
+  savedProfileSig: '',
+  outputDir: '',
+  profilesDir: '',
+  glossaryFile: '',
+  regionLang: {},
+  outputFiles: [],
+  profiles: [],
+  lastTranslated: '',
+  viewerFullLines: [],
+  viewerFilteredLines: [],
+  viewerVisibleText: '',
+  viewerPath: '',
+  viewerName: '',
+  viewerMode: 'rich',
+  viewerPageLimit: VIEWER_PAGE_SIZE,
+  viewerChapters: [],
+  glossaryEntries: [],
+  glossaryLangKey: 'en',
+  glossaryLoaded: false,
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[c]));
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add('hidden'), 3400);
+}
+
+async function api(url, body) {
+  const opts = body !== undefined
+    ? { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) }
+    : { method: 'GET' };
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function isOffline() {
+  const el = document.getElementById('offline_mode');
+  return !!(el && el.checked);
+}
+
+function formatClassName(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '?';
+  if (CLASS_DISPLAY_MAP[s]) return CLASS_DISPLAY_MAP[s];
+  const low = s.toLowerCase();
+  for (const [k, v] of Object.entries(CLASS_DISPLAY_MAP)) {
+    if (k.toLowerCase() === low) return v;
+  }
+  return s
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, ch => ch.toUpperCase());
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function parseIdList(val) {
+  return String(val || '').replace(/,/g, ' ').split(/\s+/).filter(Boolean);
+}
+
+function getForceIdSet() {
+  return new Set(parseIdList(document.getElementById('force_ids')?.value));
+}
+
+function getExcludeIdSet() {
+  return new Set(parseIdList(document.getElementById('exclude_ids')?.value));
+}
+
+function rarityBadge(rarity) {
+  const r = Number(rarity);
+  if (!Number.isFinite(r) || r <= 0) return '';
+  const cls = `r${Math.min(5, Math.max(0, Math.round(r)))}`;
+  return `<span class="badge-rarity ${cls}" title="${r}-star Servant">★${r}</span>`;
+}
+
+function faceProxyUrl(url) {
+  if (!url) return '';
+  const cacheDir = document.getElementById('cache_dir')?.value || '';
+  const region = document.getElementById('region')?.value || 'NA';
+  const params = new URLSearchParams({
+    url,
+    cache_dir: cacheDir,
+    region,
+    offline: isOffline() ? '1' : '0',
+  });
+  return `/api/face?${params.toString()}`;
+}
+
+function faceImg(url, cls) {
+  if (!url) return '';
+  return `<img class="${cls}" src="${esc(faceProxyUrl(url))}" alt="" loading="lazy" onerror="this.style.display='none'" />`;
+}
+
+function switchTab(name, btn) {
+  ['extract', 'translate', 'viewer', 'glossary'].forEach(t => {
+    document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+  });
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  const targetBtn = btn || document.querySelector(`.tab[data-tab="${name}"]`);
+  if (targetBtn) targetBtn.classList.add('active');
+  if (name === 'glossary' && !S.glossaryLoaded) {
+    loadGlossary();
+  }
+}
+
+function updateHeaderPill() {
+  const pill = document.getElementById('header-status');
+  if (!pill) return;
+  const off = isOffline();
+  pill.classList.toggle('offline', off);
+  if (S.isRunning) {
+    pill.textContent = off ? `Offline · ${S.lastProgressLabel}` : S.lastProgressLabel;
+  } else {
+    pill.textContent = off ? 'Offline (cache only)' : 'Ready';
+  }
+}
+
+function applyOfflineUI() {
+  const off = isOffline();
+  const refEl = document.getElementById('refresh');
+  const refWrap = document.getElementById('refresh-wrap');
+  if (refEl) {
+    if (off) refEl.checked = false;
+    refEl.disabled = off;
+  }
+  if (refWrap) {
+    refWrap.classList.toggle('disabled', off);
+    refWrap.title = off ? 'Disabled while Offline mode is active' : '';
+  }
+  if (off) {
+    document.getElementById('update-banner')?.classList.add('hidden');
+  }
+  updateHeaderPill();
+}
+
+async function onOfflineToggle() {
+  applyOfflineUI();
+  const off = isOffline();
+  try {
+    await api('/api/settings', {
+      region: document.getElementById('region').value,
+      cache_dir: document.getElementById('cache_dir').value,
+      offline: off,
+    });
+  } catch (_) {}
+  renderSearchTable();
+  renderSelected();
+  toast(off ? 'Offline mode enabled (local cache only).' : 'Offline mode disabled (online access restored).');
+  if (!off) {
+    checkUpdates();
+  }
+}
+
+function formatSearchMessage(st) {
+  const activeReg = document.getElementById('region')?.value || 'NA';
+  if (st.rows.length && st.region && st.region !== activeReg) {
+    return `${st.message} (showing ${st.region} results — click Search for ${activeReg})`;
+  }
+  return st.message || '';
+}
+
+function setSearchMode(mode) {
+  const qEl = document.getElementById('search-q');
+  const prevMode = S.searchMode;
+  const prevQuery = qEl.value;
+  if (S.searchState[prevMode]) {
+    S.searchState[prevMode].query = prevQuery;
+  }
+
+  S.searchMode = mode;
+  document.getElementById('sub-servants').classList.toggle('active', mode === 'servants');
+  document.getElementById('sub-figures').classList.toggle('active', mode === 'figures');
+  qEl.placeholder = mode === 'servants'
+    ? 'e.g. Morgan, Olga, 4000100...'
+    : 'e.g. olga, President, 98005000, オルガマリー...';
+
+  const st = S.searchState[mode];
+  if (!st.query.trim() && prevQuery.trim() && prevMode !== mode) {
+    st.query = prevQuery.trim();
+  }
+  qEl.value = st.query || '';
+  S.searchRows = st.rows || [];
+  document.getElementById('search-msg').textContent = formatSearchMessage(st);
+  renderSearchTable();
+}
+
+function updateCatchupUI() {
+  const region = document.getElementById('region').value;
+  const info = S.regionLang[region] || { code: 'en', label: 'English' };
+  const wrap = document.getElementById('catchup-wrap');
+  wrap.classList.toggle('hidden', region === 'JP');
+  document.getElementById('catchup-label').textContent =
+    `Merge JP-only scripts (auto-translated to ${info.label})`;
+  document.getElementById('catchup-reg').textContent = region;
+
+  if (region !== 'JP') {
+    const trLang = document.getElementById('tr-lang');
+    if ([...trLang.options].some(o => o.value === info.code)) {
+      trLang.value = info.code;
+    }
+  }
+}
+
+function onRegionChange() {
+  const region = document.getElementById('region').value;
+  const outEl = document.getElementById('out_file');
+  if (outEl.value) {
+    outEl.value = outEl.value.replace(/_(NA|JP|KR|TW|CN)(\.txt)$/i, `_${region}$2`);
+  }
+  updateCatchupUI();
+  const st = S.searchState[S.searchMode];
+  if (st) {
+    document.getElementById('search-msg').textContent = formatSearchMessage(st);
+  }
+}
+
+function onCatchupToggle() {
+  updateUnsavedIndicator();
+  if (S.searchMode === 'servants' && document.getElementById('search-q').value.trim()) {
+    doSearch();
+  }
+}
+
+async function doSearch() {
+  const mode = S.searchMode;
+  const q = document.getElementById('search-q').value.trim();
+  if (!q) return;
+  const region = document.getElementById('region').value;
+  S.searchState[mode].query = q;
+  document.getElementById('search-msg').textContent = 'Searching...';
+  try {
+    const endpoint = mode === 'servants' ? '/api/search/servants' : '/api/search/figures';
+    const data = await api(endpoint, {
+      query: q,
+      region,
+      cache_dir: document.getElementById('cache_dir').value,
+      refresh: isOffline() ? false : document.getElementById('refresh').checked,
+      include_jp: document.getElementById('include_jp_catchup').checked,
+      offline: isOffline(),
+    });
+    S.searchState[mode] = {
+      query: q,
+      rows: data.rows || [],
+      message: data.message || '',
+      region,
+    };
+    if (S.searchMode === mode) {
+      S.searchRows = S.searchState[mode].rows;
+      document.getElementById('search-msg').textContent = formatSearchMessage(S.searchState[mode]);
+      renderSearchTable();
+    }
+  } catch (err) {
+    S.searchState[mode].message = err.message;
+    if (S.searchMode === mode) {
+      document.getElementById('search-msg').textContent = err.message;
+    }
+    toast(err.message);
+  }
+}
+
+function renderSearchTable() {
+  const head = document.getElementById('search-head');
+  const body = document.getElementById('search-body');
+  if (S.searchMode === 'servants') {
+    head.innerHTML = '<tr><th>ID</th><th>No.</th><th>Class</th><th>Servant</th><th></th></tr>';
+    body.innerHTML = S.searchRows.map((r, i) => {
+      const isAdded = !!S.selected[r.id];
+      const btnCls = isAdded ? 'small success' : 'small';
+      const btnTxt = isAdded ? '✓ Added' : '+ Add';
+      return `
+      <tr ondblclick="addServant(${i})">
+        <td><code>${esc(r.id)}</code></td>
+        <td>${esc(r.collectionNo)}</td>
+        <td>${esc(formatClassName(r.className))}</td>
+        <td>
+          <div class="servant-cell">
+            ${faceImg(r.face, 'face-thumb')}
+            <div>
+              <span>${esc(r.name)}${r.name_en ? ` <span class="hint">(${esc(r.name_en)})</span>` : ''}</span>
+              ${rarityBadge(r.rarity)}
+              ${r.jp_only ? '<span class="badge-jp">JP only</span>' : ''}
+            </div>
+          </div>
+        </td>
+        <td><button class="${btnCls}" onclick="toggleServant(${i})">${btnTxt}</button></td>
+      </tr>`;
+    }).join('');
+  } else {
+    const forceSet = getForceIdSet();
+    const excludeSet = getExcludeIdSet();
+    head.innerHTML = '<tr><th>Figure ID</th><th>Uses</th><th>Bound Names (Active + Cross-Region)</th><th></th></tr>';
+    body.innerHTML = S.searchRows.map(r => {
+      const fid = String(r.id);
+      const isForced = forceSet.has(fid);
+      const isExcluded = excludeSet.has(fid);
+      return `
+      <tr>
+        <td><code>${esc(fid)}</code></td>
+        <td>${esc(r.total)}</td>
+        <td>${esc(r.names)}</td>
+        <td>
+          <div class="search-btn-group">
+            <button class="xs ${isForced ? 'success' : ''}" onclick="toggleForceId('${esc(fid)}')">${isForced ? '✓ Forced' : '+ Force ID'}</button>
+            <button class="xs ${isExcluded ? 'danger' : ''}" onclick="toggleExcludeId('${esc(fid)}')">${isExcluded ? '✓ Excluded' : '+ Exclude'}</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+}
+
+function syncIdDependentViews() {
+  if (S.searchMode === 'figures' && S.searchRows.length) {
+    renderSearchTable();
+  }
+  if (S.viewerName.toLowerCase().endsWith('_report.txt')) {
+    renderViewer();
+  }
+  updateUnsavedIndicator();
+}
+
+function addServant(idx) {
+  const r = S.searchRows[idx];
+  if (!r) return;
+  S.selected[r.id] = r;
+  renderSelected();
+  renderSearchTable();
+  updateUnsavedIndicator();
+}
+
+function toggleServant(idx) {
+  const r = S.searchRows[idx];
+  if (!r) return;
+  if (S.selected[r.id]) {
+    delete S.selected[r.id];
+  } else {
+    S.selected[r.id] = r;
+  }
+  renderSelected();
+  renderSearchTable();
+  updateUnsavedIndicator();
+}
+
+function toggleForceId(fid) {
+  const el = document.getElementById('force_ids');
+  const existing = parseIdList(el.value);
+  const idx = existing.indexOf(fid);
+  if (idx >= 0) {
+    existing.splice(idx, 1);
+    el.value = existing.join(' ');
+    toast(`Removed figure ID ${fid} from Force figure IDs.`);
+  } else {
+    existing.push(fid);
+    el.value = existing.join(' ');
+    toast(`Added figure ID ${fid} to Force figure IDs.`);
+  }
+  syncIdDependentViews();
+}
+
+function toggleExcludeId(fid) {
+  const el = document.getElementById('exclude_ids');
+  const existing = parseIdList(el.value);
+  const idx = existing.indexOf(fid);
+  if (idx >= 0) {
+    existing.splice(idx, 1);
+    el.value = existing.join(' ');
+    toast(`Removed figure ID ${fid} from Exclude figure IDs.`);
+  } else {
+    existing.push(fid);
+    el.value = existing.join(' ');
+    toast(`Added figure ID ${fid} to Exclude figure IDs.`);
+  }
+  syncIdDependentViews();
+}
+
+function addForceId(fid) {
+  toggleForceId(fid);
+}
+
+function addExcludeId(fid) {
+  toggleExcludeId(fid);
+}
+
+function removeServant(id) {
+  delete S.selected[id];
+  renderSelected();
+  if (S.searchMode === 'servants') renderSearchTable();
+  updateUnsavedIndicator();
+}
+
+function clearSelected() {
+  S.selected = {};
+  renderSelected();
+  if (S.searchMode === 'servants') renderSearchTable();
+  updateUnsavedIndicator();
+}
+
+function renderSelected() {
+  const box = document.getElementById('selected-chips');
+  const items = Object.values(S.selected);
+  if (!items.length) {
+    box.innerHTML = '<span class="hint">No servants selected.</span>';
+    return;
+  }
+  box.innerHTML = items.map(r => `
+    <span class="chip">
+      ${faceImg(r.face, 'chip-face')}
+      <span>${esc(r.id)} — ${esc(r.name_en || r.name)} [${esc(formatClassName(r.className))}]</span>
+      ${rarityBadge(r.rarity)}
+      ${r.jp_only ? '<span class="badge-jp">JP</span>' : ''}
+      <button onclick="removeServant('${esc(r.id)}')" title="Remove">×</button>
+    </span>`).join('');
+}
+
+function getStoryMode() {
+  const el = document.querySelector('input[name="story_mode"]:checked');
+  return el ? el.value : 'auto';
+}
+
+function setStoryMode(val) {
+  const el = document.querySelector(`input[name="story_mode"][value="${val || 'auto'}"]`);
+  if (el) el.checked = true;
+}
+
+function fillProfileList(profiles, keepValue) {
+  const list = profiles || [];
+  const changed = list.length !== S.profiles.length || list.some((p, i) => p !== S.profiles[i]);
+  S.profiles = list;
+
+  const sel = document.getElementById('profile-select');
+  const cur = keepValue !== undefined ? keepValue : sel.value;
+  sel.innerHTML = '<option value="">(no profile selected)</option>' +
+    list.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
+  if (list.includes(cur)) sel.value = cur;
+
+  if (changed || !document.getElementById('batch-list').children.length) {
+    renderBatchList(list);
+  }
+}
+
+function renderBatchList(profiles) {
+  const box = document.getElementById('batch-list');
+  const checkedSet = new Set(
+    [...box.querySelectorAll('input[type="checkbox"]:checked')].map(el => el.value)
+  );
+  if (!profiles || !profiles.length) {
+    box.innerHTML = '<span class="hint">No saved profiles yet.</span>';
+    return;
+  }
+  box.innerHTML = profiles.map(p => `
+    <label class="batch-item">
+      <input type="checkbox" value="${esc(p)}" ${checkedSet.has(p) ? 'checked' : ''} />
+      <span>${esc(p)}</span>
+    </label>`).join('');
+}
+
+function selectAllBatch(checked) {
+  document.querySelectorAll('#batch-list input[type="checkbox"]').forEach(el => {
+    el.checked = !!checked;
+  });
+}
+
+function fillOutputLists(files) {
+  S.outputFiles = files || [];
+  const trSel = document.getElementById('tr-file');
+  const vwSel = document.getElementById('viewer-select');
+  const trCur = trSel.value;
+  const vwCur = vwSel.value;
+  const opts = S.outputFiles.map(f => `<option value="${esc(f.path)}">${esc(f.name)} (${(f.size / 1024).toFixed(1)} KB)</option>`).join('');
+  trSel.innerHTML = opts || '<option value="">(no files in output/ yet)</option>';
+  vwSel.innerHTML = '<option value="">Select a file...</option>' + opts;
+  if (S.outputFiles.some(f => f.path === trCur)) trSel.value = trCur;
+  if (S.outputFiles.some(f => f.path === vwCur)) vwSel.value = vwCur;
+}
+
+function getProfileSnapshotSig() {
+  return JSON.stringify({
+    servant_ids: Object.keys(S.selected).sort(),
+    chara_ids: parseIdList(document.getElementById('force_ids')?.value),
+    exclude_chara_ids: parseIdList(document.getElementById('exclude_ids')?.value),
+    exclude_names: (document.getElementById('exclude_names')?.value || '').split(',').map(s => s.trim()).filter(Boolean),
+    aliases: (document.getElementById('aliases')?.value || '').split(',').map(s => s.trim()).filter(Boolean),
+    voice_myroom: !!document.getElementById('voice_myroom')?.checked,
+    voice_battle: !!document.getElementById('voice_battle')?.checked,
+    voice_form: (document.getElementById('voice_form')?.value || '').trim(),
+    include_offscreen: !!document.getElementById('include_offscreen')?.checked,
+    include_source: !!document.getElementById('include_source')?.checked,
+    promote_same_script: !!document.getElementById('promote')?.checked,
+    group_by_chapter: !!document.getElementById('group_by_chapter')?.checked,
+    deduplicate: !!document.getElementById('deduplicate')?.checked,
+    include_jp_catchup: !!document.getElementById('include_jp_catchup')?.checked,
+    story_figures: getStoryMode(),
+  });
+}
+
+function markProfileClean() {
+  S.savedProfileSig = getProfileSnapshotSig();
+  updateUnsavedIndicator();
+}
+
+function updateUnsavedIndicator() {
+  const saveBtn = document.getElementById('btn-profile-save');
+  const badge = document.getElementById('profile-unsaved-hint');
+  if (!saveBtn) return;
+  const dirty = S.savedProfileSig !== getProfileSnapshotSig();
+  saveBtn.textContent = dirty ? 'Save *' : 'Save';
+  saveBtn.classList.toggle('has-unsaved', dirty);
+  if (badge) badge.classList.toggle('hidden', !dirty);
+}
+
+async function loadProfile() {
+  const name = document.getElementById('profile-select').value;
+  if (!name) return toast('Pick a profile first.');
+  try {
+    const region = document.getElementById('region').value;
+    const cache_dir = document.getElementById('cache_dir').value;
+    const res = await api(`/api/profile?name=${encodeURIComponent(name)}&region=${encodeURIComponent(region)}&cache_dir=${encodeURIComponent(cache_dir)}`);
+    const p = res.profile;
+    S.selected = {};
+    (res.resolved_servants || []).forEach(r => S.selected[r.id] = r);
+    renderSelected();
+    document.getElementById('force_ids').value = (p.chara_ids || []).join(' ');
+    document.getElementById('exclude_ids').value = (p.exclude_chara_ids || []).join(' ');
+    document.getElementById('exclude_names').value = (p.exclude_names || []).join(', ');
+    document.getElementById('aliases').value = (p.aliases || []).join(', ');
+    document.getElementById('voice_form').value = p.voice_form || '';
+    if ('voice_myroom' in p || 'voice_battle' in p) {
+      document.getElementById('voice_myroom').checked = !!p.voice_myroom;
+      document.getElementById('voice_battle').checked = !!p.voice_battle;
+    } else {
+      const legacy = p.voice_lines !== undefined ? !!p.voice_lines : true;
+      document.getElementById('voice_myroom').checked = legacy;
+      document.getElementById('voice_battle').checked = legacy;
+    }
+    document.getElementById('include_offscreen').checked = p.include_offscreen !== undefined ? !!p.include_offscreen : true;
+    document.getElementById('include_source').checked = !!p.include_source;
+    document.getElementById('promote').checked = !!p.promote_same_script;
+    document.getElementById('group_by_chapter').checked = !!p.group_by_chapter;
+    document.getElementById('deduplicate').checked = !!p.deduplicate;
+    document.getElementById('include_jp_catchup').checked = !!p.include_jp_catchup;
+    setStoryMode(p.story_figures || 'auto');
+    const sep = S.outputDir.includes('\\') ? '\\' : '/';
+    document.getElementById('out_file').value = `${S.outputDir}${sep}${name}_${region}.txt`;
+    renderSearchTable();
+    if (S.viewerName.toLowerCase().endsWith('_report.txt')) renderViewer();
+    markProfileClean();
+    toast(`Loaded profile '${name}'.`);
+  } catch (err) { toast(err.message); }
+}
+
+function newProfile() {
+  const name = prompt('Enter a name for the new profile (e.g. olga_marie):');
+  if (!name || !name.trim()) return;
+  const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'servant';
+  const region = document.getElementById('region').value;
+  S.selected = {};
+  renderSelected();
+  ['force_ids', 'exclude_ids', 'exclude_names', 'aliases', 'voice_form'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('voice_myroom').checked = true;
+  document.getElementById('voice_battle').checked = true;
+  document.getElementById('include_offscreen').checked = true;
+  document.getElementById('include_source').checked = false;
+  document.getElementById('promote').checked = false;
+  document.getElementById('group_by_chapter').checked = false;
+  document.getElementById('deduplicate').checked = false;
+  document.getElementById('include_jp_catchup').checked = false;
+  setStoryMode('auto');
+  const sel = document.getElementById('profile-select');
+  if (![...sel.options].some(o => o.value === slug)) {
+    sel.insertAdjacentHTML('beforeend', `<option value="${esc(slug)}">${esc(slug)}</option>`);
+  }
+  sel.value = slug;
+  const sep = S.outputDir.includes('\\') ? '\\' : '/';
+  document.getElementById('out_file').value = `${S.outputDir}${sep}${slug}_${region}.txt`;
+  renderSearchTable();
+  S.savedProfileSig = '';
+  updateUnsavedIndicator();
+  toast(`New profile '${slug}' ready.`);
+}
+
+async function saveProfile() {
+  let name = document.getElementById('profile-select').value;
+  if (!name) {
+    name = prompt('Enter profile name to save:');
+    if (!name || !name.trim()) return;
+  }
+  const items = Object.values(S.selected);
+  const data = {
+    label: items.map(r => `${r.name_en || r.name} (${formatClassName(r.className)})`).join(' + '),
+    servant_ids: Object.keys(S.selected),
+    chara_ids: parseIdList(document.getElementById('force_ids').value),
+    exclude_chara_ids: parseIdList(document.getElementById('exclude_ids').value),
+    exclude_names: document.getElementById('exclude_names').value.split(',').map(s => s.trim()).filter(Boolean),
+    aliases: document.getElementById('aliases').value.split(',').map(s => s.trim()).filter(Boolean),
+    voice_myroom: document.getElementById('voice_myroom').checked,
+    voice_battle: document.getElementById('voice_battle').checked,
+    voice_form: document.getElementById('voice_form').value.trim(),
+    include_offscreen: document.getElementById('include_offscreen').checked,
+    include_source: document.getElementById('include_source').checked,
+    promote_same_script: document.getElementById('promote').checked,
+    group_by_chapter: document.getElementById('group_by_chapter').checked,
+    deduplicate: document.getElementById('deduplicate').checked,
+    include_jp_catchup: document.getElementById('include_jp_catchup').checked,
+    story_figures: getStoryMode() === 'auto' ? '' : getStoryMode(),
+  };
+  try {
+    const res = await api('/api/profile/save', { name, data });
+    fillProfileList(res.profiles, res.name);
+    markProfileClean();
+    toast(`Saved profile '${res.name}'.`);
+  } catch (err) { toast(err.message); }
+}
+
+async function deleteProfile() {
+  const name = document.getElementById('profile-select').value;
+  if (!name) return toast('Select a profile to delete.');
+  if (!confirm(`Delete profile '${name}'?`)) return;
+  try {
+    const res = await api('/api/profile/delete', { name });
+    fillProfileList(res.profiles, '');
+    markProfileClean();
+    toast(`Deleted profile '${name}'.`);
+  } catch (err) { toast(err.message); }
+}
+
+function getTranslateSettings() {
+  const engine = document.getElementById('tr-engine').value;
+  const api_key = engine === 'deepl'
+    ? document.getElementById('tr-deepl-key').value
+    : document.getElementById('tr-llm-key').value;
+  return {
+    translate_engine: engine,
+    translate_api_key: api_key,
+    translate_llm_url: document.getElementById('tr-llm-url').value,
+    translate_llm_model: document.getElementById('tr-llm-model').value,
+    translate_bilingual: document.getElementById('tr-bilingual').checked,
+  };
+}
+
+async function runExtraction() {
+  const tr = getTranslateSettings();
+  const offline = isOffline();
+  try {
+    const res = await api('/api/run', {
+      region: document.getElementById('region').value,
+      cache_dir: document.getElementById('cache_dir').value,
+      refresh: offline ? false : document.getElementById('refresh').checked,
+      offline,
+      profile_name: document.getElementById('profile-select').value,
+      servant_ids: Object.keys(S.selected),
+      force_ids: document.getElementById('force_ids').value,
+      exclude_ids: document.getElementById('exclude_ids').value,
+      exclude_names: document.getElementById('exclude_names').value,
+      aliases: document.getElementById('aliases').value,
+      story_mode: getStoryMode(),
+      voice_myroom: document.getElementById('voice_myroom').checked,
+      voice_battle: document.getElementById('voice_battle').checked,
+      voice_form: document.getElementById('voice_form').value,
+      include_offscreen: document.getElementById('include_offscreen').checked,
+      promote: document.getElementById('promote').checked,
+      group_by_chapter: document.getElementById('group_by_chapter').checked,
+      deduplicate: document.getElementById('deduplicate').checked,
+      include_jp_catchup: document.getElementById('include_jp_catchup').checked,
+      ...tr,
+      include_source: document.getElementById('include_source').checked,
+      out_file: document.getElementById('out_file').value,
+    });
+    document.getElementById('out_file').value = res.out;
+    if (document.getElementById('profile-select').value) markProfileClean();
+    toast('Extraction started.');
+  } catch (err) { toast(err.message); }
+}
+
+async function runBatch() {
+  const profiles = [...document.querySelectorAll('#batch-list input[type="checkbox"]:checked')]
+    .map(el => el.value);
+  if (!profiles.length) return toast('Select at least one profile for Batch Run.');
+  const tr = getTranslateSettings();
+  const offline = isOffline();
+  try {
+    await api('/api/batch', {
+      profiles,
+      region: document.getElementById('region').value,
+      cache_dir: document.getElementById('cache_dir').value,
+      refresh: offline ? false : document.getElementById('refresh').checked,
+      offline,
+      ...tr,
+    });
+    toast(`Batch run started (${profiles.length} profile${profiles.length > 1 ? 's' : ''}).`);
+  } catch (err) { toast(err.message); }
+}
+
+function onEngineChange() {
+  const eng = document.getElementById('tr-engine').value;
+  localStorage.setItem('fgo_tr_engine', eng);
+  document.getElementById('tr-deepl-box').classList.toggle('hidden', eng !== 'deepl');
+  document.getElementById('tr-llm-box').classList.toggle('hidden', eng !== 'llm');
+}
+
+async function runTranslate() {
+  const input_path = document.getElementById('tr-file').value;
+  if (!input_path) return toast('Pick a file to translate first.');
+  const engine = document.getElementById('tr-engine').value;
+  const api_key = engine === 'deepl'
+    ? document.getElementById('tr-deepl-key').value
+    : document.getElementById('tr-llm-key').value;
+  try {
+    await api('/api/translate', {
+      input_path,
+      engine,
+      target_lang: document.getElementById('tr-lang').value,
+      cache_dir: document.getElementById('cache_dir').value,
+      api_key,
+      llm_url: document.getElementById('tr-llm-url').value,
+      llm_model: document.getElementById('tr-llm-model').value,
+      bilingual: document.getElementById('tr-bilingual').checked,
+      translate_speakers: document.getElementById('tr-speakers').checked,
+      offline: isOffline(),
+    });
+    toast('Translation started.');
+  } catch (err) { toast(err.message); }
+}
+
+async function cancelJob() {
+  try { await api('/api/cancel', {}); } catch (err) { toast(err.message); }
+}
+
+function siblingPath(base, suffix) {
+  if (!base) return '';
+  if (!suffix) return base;
+  return base.replace(/(\.[^.\\/]+)$/, `${suffix}$1`);
+}
+
+function viewSibling(suffix) {
+  const p = siblingPath(document.getElementById('out_file').value.trim(), suffix);
+  if (!p) return toast('Run an extraction first.');
+  switchTab('viewer');
+  loadViewerFile(p);
+}
+
+function openLastTranslated() {
+  if (!S.lastTranslated) return toast('Translate a file first.');
+  switchTab('viewer');
+  loadViewerFile(S.lastTranslated);
+}
+
+async function loadViewerFile(path) {
+  if (!path) return;
+  try {
+    const res = await api(`/api/file?path=${encodeURIComponent(path)}`);
+    S.viewerPath = res.path;
+    S.viewerName = res.name || '';
+    S.viewerFullLines = (res.content || '').split('\n');
+    S.viewerPageLimit = VIEWER_PAGE_SIZE;
+    document.getElementById('viewer-meta').textContent = `${res.name} — ${res.line_count} lines (${(res.char_count / 1000).toFixed(1)}k chars)`;
+    const sel = document.getElementById('viewer-select');
+    if ([...sel.options].some(o => o.value === res.path)) sel.value = res.path;
+    renderViewer();
+  } catch (err) { toast(err.message); }
+}
+
+function onViewerFilterInput() {
+  S.viewerPageLimit = VIEWER_PAGE_SIZE;
+  renderViewer();
+}
+
+function setViewerMode(mode) {
+  S.viewerMode = mode === 'raw' ? 'raw' : 'rich';
+  document.getElementById('btn-mode-rich')?.classList.toggle('active', S.viewerMode === 'rich');
+  document.getElementById('btn-mode-raw')?.classList.toggle('active', S.viewerMode === 'raw');
+  renderViewer();
+}
+
+function loadMoreViewerLines(loadAll = false) {
+  if (loadAll) {
+    S.viewerPageLimit = S.viewerFilteredLines.length;
+  } else {
+    S.viewerPageLimit += VIEWER_PAGE_SIZE;
+  }
+  renderViewer();
+}
+
+function updateChapterDropdown(lines, isReport) {
+  const chapSel = document.getElementById('viewer-chapter');
+  if (!chapSel) return;
+  if (isReport) {
+    S.viewerChapters = [];
+    chapSel.classList.add('hidden');
+    return;
+  }
+  const chapters = [];
+  lines.forEach((line, idx) => {
+    const t = line.trim();
+    if (t.startsWith('## ')) {
+      const title = t.slice(3).trim();
+      if (title) chapters.push({ idx, title });
+    }
+  });
+  S.viewerChapters = chapters;
+  if (!chapters.length) {
+    chapSel.classList.add('hidden');
+    chapSel.innerHTML = '';
+    return;
+  }
+  chapSel.classList.remove('hidden');
+  chapSel.innerHTML = `<option value="">Jump to Chapter / Event (${chapters.length})...</option>` +
+    chapters.map(c => {
+      const label = c.title.length > 68 ? c.title.slice(0, 65) + '...' : c.title;
+      return `<option value="${c.idx}">${esc(label)}</option>`;
+    }).join('');
+}
+
+function jumpToViewerChapter(idxStr) {
+  if (idxStr === '') return;
+  const idx = Number(idxStr);
+  if (!Number.isFinite(idx) || idx < 0) return;
+  if (S.viewerMode === 'rich') {
+    if (idx >= S.viewerPageLimit) {
+      S.viewerPageLimit = idx + VIEWER_PAGE_SIZE;
+      renderViewer();
+    }
+    const target = document.getElementById(`rich-chapter-${idx}`);
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      target.classList.add('flash');
+      setTimeout(() => target.classList.remove('flash'), 1200);
+    }
+  } else {
+    const preBox = document.getElementById('viewer-box');
+    const total = Math.max(1, S.viewerFilteredLines.length);
+    preBox.scrollTop = Math.floor((idx / total) * preBox.scrollHeight);
+  }
+}
+
+function parseQuoteLine(line) {
+  let work = line;
+  let debug = '';
+  const dm = work.match(/(\s+\[chara_id:[^\]]*\](?:\s+\[[^\]]*\])*)$/);
+  if (dm) {
+    debug = dm[1].trim();
+    work = work.slice(0, dm.index);
+  }
+  const qm = work.match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (qm) {
+    return { kind: 'quote', speaker: qm[1], text: qm[2], debug };
+  }
+  return { kind: 'plain', speaker: '', text: work, debug };
+}
+
+function openSpeakerInGlossary(speaker) {
+  if (!speaker) return;
+  switchTab('glossary');
+  const srcEl = document.getElementById('gl-src');
+  const dstEl = document.getElementById('gl-dst');
+  const searchEl = document.getElementById('gl-search');
+  if (srcEl) srcEl.value = speaker;
+  if (searchEl) searchEl.value = speaker;
+  if (S.glossaryLoaded) renderGlossaryTable();
+  if (dstEl) {
+    dstEl.value = '';
+    dstEl.focus();
+  }
+  toast(`Pre-filled '${speaker}' in Glossary.`);
+}
+
+function translateCurrentViewerFile() {
+  if (!S.viewerPath) return toast('Open a file first.');
+  const trSel = document.getElementById('tr-file');
+  if (trSel) {
+    if (![...trSel.options].some(o => o.value === S.viewerPath)) {
+      trSel.insertAdjacentHTML('afterbegin', `<option value="${esc(S.viewerPath)}">${esc(S.viewerName || S.viewerPath)}</option>`);
+    }
+    trSel.value = S.viewerPath;
+  }
+  switchTab('translate');
+  toast(`Ready to translate ${S.viewerName || 'selected file'}.`);
+}
+
+function parseReportLines(lines) {
+  let section = '';
+  return lines.map(line => {
+    const t = line.trim();
+    if (t.startsWith('Figure IDs treated as this character')) section = 'allowed';
+    else if (t.startsWith('Figure IDs NOT treated as this character')) section = 'dropped';
+    else if (t.startsWith('Name ambiguity')) section = 'ambiguity';
+    else if (t.startsWith('Confirmed quotes per figure ID')) section = 'confirmed_id';
+    else if (t.startsWith('Name matched but attributed to another figure')) section = 'rejected_id';
+    else if (
+      t.startsWith('Selected servants:') || t.startsWith('Aliases used:') ||
+      t.startsWith('Results:') || t.startsWith('Confirmed quotes per displayed name:') ||
+      t.startsWith('Review reasons:') || t.startsWith('Linked scripts:') ||
+      t.startsWith('Failed downloads:') || t.startsWith('===')
+    ) {
+      section = 'other';
+    }
+    const fids = [];
+    if (section === 'allowed' || section === 'dropped' || section === 'confirmed_id' || section === 'rejected_id') {
+      const m = line.match(/^\s*-\s+(\d{5,})\s*:/);
+      if (m) fids.push(m[1]);
+    } else if (section === 'ambiguity') {
+      const seen = new Set();
+      for (const m of line.matchAll(/(\d{5,})\((?:SELECTED|EXCLUDED|other)\)/g)) {
+        if (!seen.has(m[1])) { seen.add(m[1]); fids.push(m[1]); }
+      }
+    }
+    return { line, section, fids };
+  });
+}
+
+function renderViewer() {
+  const q = document.getElementById('viewer-filter').value.trim().toLowerCase();
+  const isReport = S.viewerName.toLowerCase().endsWith('_report.txt');
+  const preBox = document.getElementById('viewer-box');
+  const richBox = document.getElementById('rich-viewer');
+  const richHint = document.getElementById('rich-hint-bar');
+  const modeToggle = document.getElementById('viewer-mode-toggle');
+  const repBox = document.getElementById('report-viewer');
+  const repBar = document.getElementById('report-bar');
+
+  if (isReport) {
+    updateChapterDropdown([], true);
+    const annotated = parseReportLines(S.viewerFullLines);
+    const filtered = q ? annotated.filter(item => item.line.toLowerCase().includes(q)) : annotated;
+    S.viewerFilteredLines = filtered.map(item => item.line);
+    S.viewerVisibleText = S.viewerFilteredLines.join('\n');
+    preBox.classList.add('hidden');
+    richBox.classList.add('hidden');
+    richHint.classList.add('hidden');
+    modeToggle.classList.add('hidden');
+    repBar.classList.remove('hidden');
+    repBox.classList.remove('hidden');
+
+    const forceSet = getForceIdSet();
+    const excludeSet = getExcludeIdSet();
+    repBox.innerHTML = filtered.map(item => {
+      if (!item.fids.length) {
+        return `<div class="report-line"><span class="report-line-text">${esc(item.line) || '&nbsp;'}</span></div>`;
+      }
+      const multi = item.fids.length > 1;
+      const shown = item.fids.slice(0, 4);
+      const btns = shown.map(fid => {
+        const tag = multi ? ` ${fid}` : '';
+        const isForced = forceSet.has(fid);
+        const isExcluded = excludeSet.has(fid);
+        return `
+          <button class="xs ${isForced ? 'success' : ''}" onclick="toggleForceId('${esc(fid)}')" title="Toggle ${esc(fid)} in Force figure IDs">${isForced ? '✓ Forced' : '+ Force ID'}${esc(tag)}</button>
+          <button class="xs ${isExcluded ? 'danger' : ''}" onclick="toggleExcludeId('${esc(fid)}')" title="Toggle ${esc(fid)} in Exclude figure IDs">${isExcluded ? '✓ Excluded' : '+ Exclude'}${esc(tag)}</button>`;
+      }).join('');
+      return `<div class="report-line"><span class="report-line-text">${esc(item.line)}</span><span class="report-actions">${btns}</span></div>`;
+    }).join('');
+    return;
+  }
+
+  const lines = q ? S.viewerFullLines.filter(l => l.toLowerCase().includes(q)) : S.viewerFullLines;
+  S.viewerFilteredLines = lines;
+  S.viewerVisibleText = lines.join('\n');
+  updateChapterDropdown(lines, false);
+
+  repBar.classList.add('hidden');
+  repBox.classList.add('hidden');
+  modeToggle.classList.remove('hidden');
+
+  if (S.viewerMode === 'raw') {
+    richBox.classList.add('hidden');
+    richHint.classList.add('hidden');
+    preBox.classList.remove('hidden');
+    preBox.textContent = S.viewerVisibleText;
+    return;
+  }
+
+  preBox.classList.add('hidden');
+  richBox.classList.remove('hidden');
+  richHint.classList.remove('hidden');
+
+  if (!lines.length) {
+    richBox.innerHTML = '<div class="hint">No lines to display.</div>';
+    document.getElementById('rich-page-info').textContent = '0 lines';
+    return;
+  }
+
+  const shownCount = Math.min(lines.length, S.viewerPageLimit);
+  const slice = lines.slice(0, shownCount);
+  const parts = slice.map((line, idx) => {
+    const t = line.trim();
+    if (!t) return '<div class="rich-blank"></div>';
+    if (t.startsWith('## ')) {
+      return `<div class="rich-chapter" id="rich-chapter-${idx}">${esc(t.slice(3).trim())}</div>`;
+    }
+    if (t.startsWith('#')) {
+      return `<div class="rich-comment">${esc(t)}</div>`;
+    }
+    const parsed = parseQuoteLine(line);
+    if (parsed.kind === 'quote') {
+      return `<div class="rich-quote"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button><span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
+    }
+    return `<div class="rich-plain">${esc(line)}</div>`;
+  });
+
+  const remaining = lines.length - shownCount;
+  if (remaining > 0) {
+    const nextChunk = Math.min(VIEWER_PAGE_SIZE, remaining);
+    parts.push(`
+      <div class="rich-load-more">
+        <button class="primary small" onclick="loadMoreViewerLines(false)">Load ${nextChunk} more (${remaining} remaining)</button>
+        <button class="small" onclick="loadMoreViewerLines(true)">Load all</button>
+      </div>`);
+  }
+  richBox.innerHTML = parts.join('');
+  document.getElementById('rich-page-info').textContent = `Showing ${shownCount.toLocaleString()} of ${lines.length.toLocaleString()} lines`;
+}
+
+function exportViewer(fmt) {
+  if (!S.viewerPath || !S.viewerFilteredLines.length) {
+    return toast('Load a file first before exporting.');
+  }
+  const baseName = (S.viewerName || 'quotes').replace(/\.[^.]+$/, '');
+  const records = [];
+  let currentChapter = '';
+  S.viewerFilteredLines.forEach((line, idx) => {
+    const t = line.trim();
+    if (!t) return;
+    if (t.startsWith('## ')) {
+      currentChapter = t.slice(3).trim();
+      return;
+    }
+    if (t.startsWith('#')) return;
+    const parsed = parseQuoteLine(line);
+    records.push({
+      line: idx + 1,
+      chapter: currentChapter,
+      speaker: parsed.speaker,
+      text: parsed.text,
+      ...(parsed.debug ? { source: parsed.debug } : {}),
+    });
+  });
+
+  let content = '';
+  let mime = 'text/plain;charset=utf-8';
+  const ext = fmt;
+
+  if (fmt === 'json') {
+    content = JSON.stringify(records, null, 2);
+    mime = 'application/json;charset=utf-8';
+  } else if (fmt === 'csv') {
+    const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = ['chapter,speaker,text'];
+    records.forEach(r => rows.push([csvCell(r.chapter), csvCell(r.speaker), csvCell(r.text)].join(',')));
+    content = '\uFEFF' + rows.join('\r\n') + '\r\n';
+    mime = 'text/csv;charset=utf-8';
+  } else if (fmt === 'md') {
+    const md = [`# ${baseName}`, ''];
+    let lastChap = null;
+    records.forEach(r => {
+      if (r.chapter && r.chapter !== lastChap) {
+        md.push('', `## ${r.chapter}`, '');
+        lastChap = r.chapter;
+      }
+      if (r.speaker) {
+        md.push(`- **${r.speaker}:** ${r.text}`);
+      } else {
+        md.push(`- ${r.text}`);
+      }
+    });
+    content = md.join('\n').replace(/\n{3,}/g, '\n\n') + '\n';
+    mime = 'text/markdown;charset=utf-8';
+  } else {
+    return;
+  }
+
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${baseName}.${ext}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`Exported ${records.length} line(s) as ${baseName}.${ext}.`);
+}
+
+function copyViewer() {
+  navigator.clipboard.writeText(S.viewerVisibleText || '');
+  toast('Copied visible text to clipboard.');
+}
+
+async function openPath(kind) {
+  let path = '';
+  if (kind === 'output_dir') path = S.outputDir;
+  else if (kind === 'profiles_dir') path = S.profilesDir;
+  else if (kind === 'viewer') path = S.viewerPath;
+  else if (kind === 'glossary_file') path = S.glossaryFile;
+  if (!path) return toast('Nothing selected yet.');
+  try { await api('/api/open', { path }); } catch (err) { toast(err.message); }
+}
+
+function applyGlossaryPayload(res) {
+  S.glossaryEntries = res.entries || [];
+  S.glossaryLangKey = res.lang_key || 'en';
+  S.glossaryLoaded = true;
+  if (res.glossary_file) S.glossaryFile = res.glossary_file;
+  const c = res.counts || { custom: 0, servant: 0, figure: 0 };
+  document.getElementById('glossary-stats').textContent =
+    `${res.total || 0} terms (${c.custom || 0} custom, ${c.servant || 0} servant, ${c.figure || 0} figure)`;
+  renderGlossaryTable();
+}
+
+async function loadGlossary() {
+  const lang = document.getElementById('gl-lang').value || 'en';
+  const cache_dir = document.getElementById('cache_dir').value;
+  document.getElementById('glossary-stats').textContent = 'Loading glossary...';
+  try {
+    const res = await api(`/api/glossary?target_lang=${encodeURIComponent(lang)}&cache_dir=${encodeURIComponent(cache_dir)}`);
+    applyGlossaryPayload(res);
+  } catch (err) {
+    document.getElementById('glossary-stats').textContent = err.message;
+    toast(err.message);
+  }
+}
+
+function renderGlossaryTable() {
+  const q = (document.getElementById('gl-search').value || '').trim().toLowerCase();
+  const originFilter = document.getElementById('gl-origin').value || 'all';
+  const filtered = S.glossaryEntries.filter(e => {
+    if (originFilter !== 'all' && e.kind !== originFilter) return false;
+    if (!q) return true;
+    return (
+      e.source.toLowerCase().includes(q) ||
+      e.target.toLowerCase().includes(q) ||
+      e.origin.toLowerCase().includes(q)
+    );
+  });
+  S.glossaryFiltered = filtered;
+
+  const limit = 400;
+  const slice = filtered.slice(0, limit);
+  const body = document.getElementById('gl-body');
+  if (!slice.length) {
+    body.innerHTML = '<tr><td colspan="4" class="hint">No matching glossary entries found.</td></tr>';
+  } else {
+    body.innerHTML = slice.map((e, i) => {
+      const badgeCls = e.kind === 'custom' ? 'origin-custom' : (e.kind === 'servant' ? 'origin-servant' : 'origin-figure');
+      const badgeTxt = e.kind === 'custom' ? `custom (${e.scope})` : e.origin;
+      const actions = e.kind === 'custom'
+        ? `<button class="xs" onclick="prefillGlossary(${i})">Edit</button> <button class="xs danger" onclick="deleteGlossaryByIdx(${i})">Delete</button>`
+        : `<button class="xs" onclick="prefillGlossary(${i})">Override</button>`;
+      return `
+        <tr>
+          <td><code>${esc(e.source)}</code></td>
+          <td>${esc(e.target)}</td>
+          <td><span class="badge-origin ${badgeCls}">${esc(badgeTxt)}</span></td>
+          <td>${actions}</td>
+        </tr>`;
+    }).join('');
+  }
+
+  const footer = document.getElementById('gl-footer');
+  footer.textContent = filtered.length > limit
+    ? `Showing first ${limit} of ${filtered.length} matching entries — type in Search Terms to narrow results.`
+    : `Showing ${filtered.length} matching ${filtered.length === 1 ? 'entry' : 'entries'}.`;
+}
+
+function prefillGlossary(idx) {
+  const e = (S.glossaryFiltered || [])[idx];
+  if (!e) return;
+  document.getElementById('gl-src').value = e.source;
+  document.getElementById('gl-dst').value = e.target;
+  document.getElementById('gl-scope').value = e.scope === '*' ? '*' : 'lang';
+  document.getElementById('gl-dst').focus();
+}
+
+async function addGlossaryEntry() {
+  const source = document.getElementById('gl-src').value.trim();
+  const target = document.getElementById('gl-dst').value.trim();
+  const scope = document.getElementById('gl-scope').value || 'lang';
+  const target_lang = document.getElementById('gl-lang').value || 'en';
+  const cache_dir = document.getElementById('cache_dir').value;
+  if (!source || !target) return toast('Enter both a source term and a preferred translation.');
+  try {
+    const res = await api('/api/glossary/set', { source, target, scope, target_lang, cache_dir });
+    applyGlossaryPayload(res);
+    document.getElementById('gl-src').value = '';
+    document.getElementById('gl-dst').value = '';
+    toast(`Saved glossary override: ${source} -> ${target}`);
+  } catch (err) { toast(err.message); }
+}
+
+async function deleteGlossaryByIdx(idx) {
+  const e = (S.glossaryFiltered || [])[idx];
+  if (!e) return;
+  const target_lang = document.getElementById('gl-lang').value || 'en';
+  const cache_dir = document.getElementById('cache_dir').value;
+  try {
+    const res = await api('/api/glossary/delete', {
+      source: e.source,
+      raw_key: e.raw_key,
+      scope: e.scope,
+      target_lang,
+      cache_dir,
+    });
+    applyGlossaryPayload(res);
+    toast(`Deleted custom override for '${e.source}'.`);
+  } catch (err) { toast(err.message); }
+}
+
+function classifyLogLine(line) {
+  const s = String(line || '');
+  const low = s.toLowerCase();
+  if (low.includes('[error]') || low.includes('[batch error]') || low.includes('error:') || low.includes('traceback')) {
+    return 'log-error';
+  }
+  if (low.includes('[offline]')) {
+    return 'log-offline';
+  }
+  if (low.includes('[warning]') || low.includes('[skip]') || low.includes('cancelled')) {
+    return 'log-warn';
+  }
+  if (low.includes('[done]') || low.includes('finished') || low.includes('wrote ') || low.includes('saved ')) {
+    return 'log-ok';
+  }
+  if (/^\[(app|batch|translate|glossary|profile|cache|jp-catchup|voices)/i.test(s.trim())) {
+    return 'log-info';
+  }
+  return 'log-default';
+}
+
+function appendLogLines(lines) {
+  if (!lines || !lines.length) return;
+  const box = document.getElementById('log-box');
+  if (!box) return;
+  const frag = document.createDocumentFragment();
+  lines.forEach(line => {
+    S.logLines.push(line);
+    const div = document.createElement('div');
+    div.className = `log-line ${classifyLogLine(line)}`;
+    div.textContent = line;
+    frag.appendChild(div);
+  });
+  box.appendChild(frag);
+  while (box.childElementCount > MAX_LOG_LINES) {
+    box.removeChild(box.firstElementChild);
+  }
+  if (S.logLines.length > MAX_LOG_LINES) {
+    S.logLines = S.logLines.slice(-MAX_LOG_LINES);
+  }
+  if (S.logAutoScroll) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function copyLog() {
+  navigator.clipboard.writeText(S.logLines.join('\n'));
+  toast('Copied activity log to clipboard.');
+}
+
+function clearLog() {
+  S.logLines = [];
+  const box = document.getElementById('log-box');
+  if (box) box.innerHTML = '';
+  S.logAutoScroll = true;
+  document.getElementById('log-scroll-pill')?.classList.add('hidden');
+}
+
+function resumeLogAutoScroll() {
+  const box = document.getElementById('log-box');
+  S.logAutoScroll = true;
+  document.getElementById('log-scroll-pill')?.classList.add('hidden');
+  if (box) box.scrollTop = box.scrollHeight;
+}
+
+async function checkUpdates() {
+  if (isOffline()) return;
+  try {
+    const cache_dir = document.getElementById('cache_dir').value;
+    const res = await api(`/api/updates?cache_dir=${encodeURIComponent(cache_dir)}&offline=0`);
+    const updates = res.updates || {};
+    const stale = Object.entries(updates)
+      .filter(([, info]) => info && info.update_available)
+      .map(([reg]) => reg);
+    if (stale.length && !isOffline()) {
+      document.getElementById('update-banner-text').textContent =
+        `Atlas Academy game data update available for: ${stale.join(', ')}. Enable "Re-download metadata" on your next run to fetch new scripts.`;
+      document.getElementById('update-banner').classList.remove('hidden');
+    }
+  } catch (_) {
+    // Non-blocking: ignore offline / timeout errors
+  }
+}
+
+function enableRefreshFromBanner() {
+  if (isOffline()) return toast('Disable Offline mode first to re-download metadata.');
+  document.getElementById('refresh').checked = true;
+  document.getElementById('update-banner').classList.add('hidden');
+  toast('Enabled "Re-download metadata" for your next run.');
+}
+
+function dismissUpdateBanner() {
+  document.getElementById('update-banner').classList.add('hidden');
+}
+
+function formatTimestamp(ts) {
+  if (!ts) return '—';
+  try {
+    return new Date(ts * 1000).toLocaleString();
+  } catch (_) {
+    return '—';
+  }
+}
+
+function renderCacheStats(stats) {
+  const pathEl = document.getElementById('cache-modal-path');
+  const bodyEl = document.getElementById('cache-modal-body');
+  if (pathEl) pathEl.textContent = `Cache folder: ${stats.cache_dir || ''}`;
+  const tr = stats.translations || { file_count: 0, entry_count: 0, total_bytes: 0, files: [] };
+  const regions = stats.regions || {};
+
+  const regionRows = Object.entries(regions).map(([reg, info]) => {
+    const badges = [
+      info.has_servants ? 'Servants' : null,
+      info.has_war ? 'Wars' : null,
+      info.has_script_index ? 'Index' : null,
+      info.has_figure_index ? 'NPCs' : null,
+    ].filter(Boolean).join(', ') || 'Empty';
+    return `
+      <tr>
+        <td><b>${esc(reg)}</b></td>
+        <td>${(info.scripts_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.scripts_bytes)})</span></td>
+        <td>${(info.exports_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.exports_bytes)})</span></td>
+        <td>${(info.faces_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.faces_bytes)})</span></td>
+        <td class="hint">${esc(badges)}${info.last_updated ? `<br/>Updated: ${esc(formatTimestamp(info.last_updated))}` : ''}</td>
+        <td><b>${formatBytes(info.total_bytes)}</b></td>
+      </tr>`;
+  }).join('');
+
+  const trFilesHtml = tr.files && tr.files.length
+    ? tr.files.map(f => `<li><code>${esc(f.name)}</code> — ${(f.entries || 0).toLocaleString()} cached string(s) (${formatBytes(f.bytes)})</li>`).join('')
+    : '<li class="hint">No cached translations yet.</li>';
+
+  bodyEl.innerHTML = `
+    <div class="cache-summary-grid">
+      <div class="cache-stat-card"><div class="cache-stat-label">Total Cache Size</div><div class="cache-stat-val">${formatBytes(stats.total_bytes)}</div></div>
+      <div class="cache-stat-card"><div class="cache-stat-label">Total Cached Files</div><div class="cache-stat-val">${(stats.total_files || 0).toLocaleString()}</div></div>
+      <div class="cache-stat-card"><div class="cache-stat-label">Translation Entries</div><div class="cache-stat-val">${(tr.entry_count || 0).toLocaleString()} <span class="hint">(${formatBytes(tr.total_bytes)})</span></div></div>
+    </div>
+    <div class="table-wrap" style="max-height:240px;margin-bottom:10px">
+      <table>
+        <thead>
+          <tr><th>Region</th><th>Scripts</th><th>Exports</th><th>Faces</th><th>Metadata</th><th>Size</th></tr>
+        </thead>
+        <tbody>${regionRows}</tbody>
+      </table>
+    </div>
+    <div class="hint" style="margin-bottom:4px"><b>Translation Cache Files (${tr.file_count || 0}):</b></div>
+    <ul style="margin:0;padding-left:18px;font-size:12px;line-height:1.6">${trFilesHtml}</ul>
+  `;
+  const clearBtn = document.getElementById('btn-clear-tr-cache');
+  if (clearBtn) clearBtn.disabled = !(tr.file_count > 0);
+}
+
+async function refreshCacheStats() {
+  const bodyEl = document.getElementById('cache-modal-body');
+  if (bodyEl) bodyEl.innerHTML = '<div class="hint">Scanning local cache...</div>';
+  try {
+    const cache_dir = document.getElementById('cache_dir').value;
+    const stats = await api(`/api/cache/stats?cache_dir=${encodeURIComponent(cache_dir)}`);
+    renderCacheStats(stats);
+  } catch (err) {
+    if (bodyEl) bodyEl.innerHTML = `<div class="hint">Failed to load cache info: ${esc(err.message)}</div>`;
+    toast(err.message);
+  }
+}
+
+function openCacheModal() {
+  document.getElementById('cache-modal')?.classList.remove('hidden');
+  refreshCacheStats();
+}
+
+function closeCacheModal() {
+  document.getElementById('cache-modal')?.classList.add('hidden');
+}
+
+async function clearTranslationCache() {
+  if (!confirm('Clear all cached translations in .fgo_cache/translations/?\n\nYour downloaded FGO scripts, metadata, and face icons will NOT be touched.')) {
+    return;
+  }
+  try {
+    const cache_dir = document.getElementById('cache_dir').value;
+    const res = await api('/api/cache/clear-translations', { cache_dir });
+    if (res.stats) renderCacheStats(res.stats);
+    toast(`Cleared ${res.cleared_files || 0} translation cache file(s).`);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function quitApp() {
+  try { await api('/api/shutdown', {}); } catch (_) {}
+  document.body.innerHTML = '<div style="padding:40px;text-align:center;color:#93a0b8"><h2>FGO Quote Parser stopped.</h2><p>You can close this browser tab.</p></div>';
+}
+
+async function pollStatus() {
+  try {
+    const st = await api(`/api/status?since=${S.logCursor}`);
+    if (st.logs && st.logs.length) {
+      appendLogLines(st.logs);
+      S.logCursor = st.log_total;
+    }
+    const pct = st.progress.total > 0
+      ? Math.min(100, Math.round((st.progress.current / st.progress.total) * 100))
+      : (st.running ? 10 : 0);
+    const label = st.progress.total > 0
+      ? `[${st.progress.stage}] ${st.progress.current}/${st.progress.total} (${pct}%)`
+      : st.progress.stage;
+
+    S.isRunning = !!st.running;
+    S.lastProgressLabel = label || 'Ready';
+    updateHeaderPill();
+    document.getElementById('btn-run').disabled = st.running;
+    document.getElementById('btn-cancel').disabled = !st.running;
+    document.getElementById('btn-batch-run').disabled = st.running;
+    document.getElementById('btn-tr-run').disabled = st.running;
+    document.getElementById('btn-tr-cancel').disabled = !st.running;
+
+    if (st.job_type === 'translation' || (!st.running && st.last_translated && st.last_translated !== S.lastTranslated)) {
+      document.getElementById('tr-progress-bar').style.width = `${st.running ? pct : 100}%`;
+      document.getElementById('tr-progress-text').textContent = label;
+    } else {
+      document.getElementById('progress-bar').style.width = `${st.running ? pct : (st.progress.stage.startsWith('Finished') ? 100 : 0)}%`;
+      document.getElementById('progress-text').textContent = label;
+    }
+
+    if (st.last_translated) S.lastTranslated = st.last_translated;
+    if (st.output_files) {
+      const prevSig = S.outputFiles.map(f => `${f.name}:${f.size}`).join('|');
+      const nextSig = st.output_files.map(f => `${f.name}:${f.size}`).join('|');
+      if (prevSig !== nextSig) fillOutputLists(st.output_files);
+    }
+    if (st.profiles) fillProfileList(st.profiles);
+  } catch (_) {}
+}
+
+function bindInteractiveListeners() {
+  const logBox = document.getElementById('log-box');
+  if (logBox) {
+    logBox.addEventListener('scroll', () => {
+      const atBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) <= 24;
+      S.logAutoScroll = atBottom;
+      document.getElementById('log-scroll-pill')?.classList.toggle('hidden', atBottom);
+    });
+  }
+
+  const richBox = document.getElementById('rich-viewer');
+  if (richBox) {
+    richBox.addEventListener('click', ev => {
+      const pill = ev.target.closest('.speaker-pill');
+      if (pill && pill.dataset.speaker) {
+        openSpeakerInGlossary(pill.dataset.speaker);
+      }
+    });
+  }
+
+  ['force_ids', 'exclude_ids'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', syncIdDependentViews);
+  });
+  ['exclude_names', 'aliases', 'voice_form'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', updateUnsavedIndicator);
+  });
+  ['voice_myroom', 'voice_battle', 'include_offscreen', 'include_source', 'promote', 'group_by_chapter', 'deduplicate'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', updateUnsavedIndicator);
+  });
+  document.querySelectorAll('input[name="story_mode"]').forEach(el => {
+    el.addEventListener('change', updateUnsavedIndicator);
+  });
+
+  document.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') closeCacheModal();
+  });
+}
+
+async function init() {
+  const data = await api('/api/init');
+  S.outputDir = data.output_dir;
+  S.profilesDir = data.profiles_dir;
+  S.glossaryFile = data.glossary_file || '';
+  S.regionLang = data.region_lang || {};
+
+  const regSel = document.getElementById('region');
+  regSel.innerHTML = data.regions.map(r => `<option value="${r}">${r}</option>`).join('');
+  regSel.value = data.settings.region || 'NA';
+  document.getElementById('cache_dir').value = data.settings.cache_dir || '';
+  document.getElementById('out_file').value = data.settings.out_file || '';
+  document.getElementById('offline_mode').checked = !!data.settings.offline;
+  applyOfflineUI();
+
+  const langOpts = (data.target_languages || []).map(l => `<option value="${esc(l.code)}">${esc(l.label)}</option>`).join('');
+  document.getElementById('tr-lang').innerHTML = langOpts;
+  document.getElementById('gl-lang').innerHTML = langOpts;
+
+  const savedEng = localStorage.getItem('fgo_tr_engine');
+  if (savedEng) document.getElementById('tr-engine').value = savedEng;
+  document.getElementById('tr-deepl-key').value = localStorage.getItem('fgo_deepl_key') || '';
+  document.getElementById('tr-llm-url').value = localStorage.getItem('fgo_llm_url') || 'http://localhost:11434/v1';
+  document.getElementById('tr-llm-model').value = localStorage.getItem('fgo_llm_model') || 'llama3.1';
+  document.getElementById('tr-llm-key').value = localStorage.getItem('fgo_llm_key') || '';
+  onEngineChange();
+
+  bindInteractiveListeners();
+  updateCatchupUI();
+  fillProfileList(data.profiles, '');
+  fillOutputLists(data.output_files);
+  renderSelected();
+  setSearchMode('servants');
+  markProfileClean();
+  if (!isOffline()) {
+    checkUpdates();
+  }
+  setInterval(pollStatus, 700);
+}
+
+init();
+
+
+
+
+
+

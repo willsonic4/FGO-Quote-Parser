@@ -1,19 +1,22 @@
 """
 fgo_quotes_web.py -- Local browser interface for FGO Quote Parser (zero extra installs).
 
-Double-click CLICK ME.bat or run:
+Double-click RUN ME.bat or run:
     python fgo_quotes_web.py
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+import unicodedata
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +27,14 @@ import fgo_quotes  # noqa: E402
 
 SETTINGS_FILE = HERE / "gui_settings.json"
 OUTPUT_DIR = HERE / "output"
+WEB_DIR = HERE / "web"
+
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+}
 
 
 def open_path(path: str) -> bool:
@@ -39,15 +50,20 @@ def open_path(path: str) -> bool:
 
 
 def load_settings() -> dict:
-    defaults = {
+    defaults: Dict[str, Any] = {
         "region": "NA",
         "cache_dir": str(HERE / ".fgo_cache"),
         "out_file": "",
+        "offline": False,
     }
     try:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            defaults.update({k: v for k, v in data.items() if k in defaults and isinstance(v, str)})
+            for k in ("region", "cache_dir", "out_file"):
+                if isinstance(data.get(k), str):
+                    defaults[k] = data[k]
+            if isinstance(data.get("offline"), bool):
+                defaults["offline"] = data["offline"]
     except Exception:  # noqa: BLE001
         pass
     if defaults["region"] not in fgo_quotes.REGIONS:
@@ -55,14 +71,171 @@ def load_settings() -> dict:
     return defaults
 
 
-def save_settings(region: str, cache_dir: str, out_file: str) -> None:
+def save_settings(
+    region: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    out_file: Optional[str] = None,
+    offline: Optional[bool] = None,
+) -> dict:
+    cur = load_settings()
+    if region is not None and region in fgo_quotes.REGIONS:
+        cur["region"] = region
+    if cache_dir is not None:
+        cur["cache_dir"] = cache_dir
+    if out_file is not None:
+        cur["out_file"] = out_file
+    if offline is not None:
+        cur["offline"] = bool(offline)
     try:
         SETTINGS_FILE.write_text(
-            json.dumps({"region": region, "cache_dir": cache_dir, "out_file": out_file}, indent=2),
+            json.dumps(cur, indent=2),
             encoding="utf-8",
         )
     except Exception:  # noqa: BLE001
         pass
+    return cur
+
+
+def _parse_bool_qs(qs: Dict[str, List[str]], key: str, default: bool = False) -> bool:
+    vals = qs.get(key)
+    if not vals:
+        return default
+    raw = (vals[0] or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+_SAFE_FACE_RE = re.compile(r"^[A-Za-z0-9._-]+\.png$", re.IGNORECASE)
+
+
+def _resolve_face_target(url: str, cache_dir: str, region_hint: str = "") -> Tuple[Optional[Path], Optional[str]]:
+    """Strictly validate an Atlas Academy face PNG URL and return its safe local cache Path."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme != "https" or parsed.netloc != "static.atlasacademy.io":
+        return None, "Only https://static.atlasacademy.io URLs are permitted."
+    if parsed.params or parsed.query or parsed.fragment:
+        return None, "Unexpected URL parameters."
+    raw_parts = [p for p in parsed.path.split("/") if p]
+    if not raw_parts or any(p in (".", "..") or "\\" in p for p in raw_parts):
+        return None, "Invalid image path."
+
+    region = raw_parts[0].upper() if raw_parts[0].upper() in fgo_quotes.REGIONS else ""
+    if not region:
+        hint = (region_hint or "").strip().upper()
+        region = hint if hint in fgo_quotes.REGIONS else "NA"
+
+    raw_name = raw_parts[-1]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).lstrip(".")
+    if not safe_name or not _SAFE_FACE_RE.match(safe_name):
+        return None, "Only PNG face assets are supported."
+
+    faces_dir = (Path(cache_dir) / region / "Faces").resolve()
+    dest = (faces_dir / safe_name).resolve()
+    if dest.parent != faces_dir:
+        return None, "Unsafe target path."
+    return dest, None
+
+
+def _dir_stats(directory: Path, ext_filter: Optional[str] = None) -> Tuple[int, int]:
+    count = 0
+    total_bytes = 0
+    if not directory.exists() or not directory.is_dir():
+        return 0, 0
+    for root, _dirs, files in os.walk(directory):
+        for fname in files:
+            if ext_filter and not fname.lower().endswith(ext_filter):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                total_bytes += os.path.getsize(fpath)
+                count += 1
+            except OSError:
+                pass
+    return count, total_bytes
+
+
+def _collect_cache_stats(cache_dir: str) -> dict:
+    root = Path(cache_dir).resolve()
+    regions_out: Dict[str, dict] = {}
+    grand_files = 0
+    grand_bytes = 0
+
+    for reg in fgo_quotes.REGIONS:
+        reg_dir = root / reg
+        exp_dir = reg_dir / "Exports"
+        scr_dir = reg_dir / "Script"
+        face_dir = reg_dir / "Faces"
+
+        exp_count, exp_bytes = _dir_stats(exp_dir)
+        scr_count, scr_bytes = _dir_stats(scr_dir, ".txt")
+        face_count, face_bytes = _dir_stats(face_dir, ".png")
+
+        war_file = exp_dir / "nice_war.json"
+        last_updated = int(war_file.stat().st_mtime) if war_file.exists() else 0
+        reg_files = exp_count + scr_count + face_count
+        reg_bytes = exp_bytes + scr_bytes + face_bytes
+        grand_files += reg_files
+        grand_bytes += reg_bytes
+
+        regions_out[reg] = {
+            "has_data": reg_files > 0,
+            "scripts_count": scr_count,
+            "scripts_bytes": scr_bytes,
+            "exports_count": exp_count,
+            "exports_bytes": exp_bytes,
+            "faces_count": face_count,
+            "faces_bytes": face_bytes,
+            "has_war": war_file.exists(),
+            "has_servants": (exp_dir / "basic_servant.json").exists(),
+            "has_script_index": (exp_dir / "script_index.json").exists(),
+            "has_figure_index": (exp_dir / "figure_index.json").exists(),
+            "last_updated": last_updated,
+            "total_files": reg_files,
+            "total_bytes": reg_bytes,
+        }
+
+    tr_dir = root / "translations"
+    tr_files: List[dict] = []
+    tr_total_bytes = 0
+    tr_total_entries = 0
+    if tr_dir.exists() and tr_dir.is_dir():
+        for p in sorted(tr_dir.glob("*.json")):
+            if not p.is_file():
+                continue
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                sz = 0
+            entries = 0
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    entries = len(data)
+            except Exception:  # noqa: BLE001
+                entries = 0
+            tr_files.append({"name": p.name, "bytes": sz, "entries": entries})
+            tr_total_bytes += sz
+            tr_total_entries += entries
+
+    grand_files += len(tr_files)
+    grand_bytes += tr_total_bytes
+
+    return {
+        "cache_dir": str(root),
+        "exists": root.exists(),
+        "regions": regions_out,
+        "translations": {
+            "file_count": len(tr_files),
+            "entry_count": tr_total_entries,
+            "total_bytes": tr_total_bytes,
+            "files": tr_files,
+        },
+        "total_files": grand_files,
+        "total_bytes": grand_bytes,
+    }
 
 
 def list_output_files() -> list:
@@ -120,22 +293,68 @@ class JobState:
 
 
 STATE = JobState()
-SERVER_REF = {"server": None}
+SERVER_REF: Dict[str, Optional[ThreadingHTTPServer]] = {"server": None}
 
 
-def _split_list(value: str) -> list:
+def _split_list(value: str) -> List[str]:
     return [v for v in (value or "").replace(",", " ").split() if v]
 
 
-def _split_names(value: str) -> list:
+def _split_names(value: str) -> List[str]:
     return [v.strip() for v in (value or "").split(",") if v.strip()]
 
 
+def _build_glossary_payload(cache_dir: str, target_lang: str) -> dict:
+    spec = fgo_quotes._lang_spec(target_lang)
+    lang_key = spec["google"]
+    combined = fgo_quotes.get_combined_glossary(cache_dir, target_lang)
+    user_all = fgo_quotes.load_user_glossary()
+    global_bucket = {unicodedata.normalize("NFKC", k).strip(): k for k in user_all.get("*", {})}
+    lang_bucket = {unicodedata.normalize("NFKC", k).strip(): k for k in user_all.get(lang_key, {})}
+
+    entries: List[dict] = []
+    counts = {"custom": 0, "servant": 0, "figure": 0}
+    for src, info in combined.items():
+        origin = str(info.get("source") or "")
+        if origin == "custom":
+            kind = "custom"
+            scope = lang_key if src in lang_bucket else "*"
+            raw_key = lang_bucket.get(src) or global_bucket.get(src) or src
+        elif origin == "servant":
+            kind = "servant"
+            scope = ""
+            raw_key = src
+        else:
+            kind = "figure"
+            scope = ""
+            raw_key = src
+        counts[kind] += 1
+        entries.append({
+            "source": src,
+            "raw_key": raw_key,
+            "target": str(info.get("target") or ""),
+            "origin": origin,
+            "kind": kind,
+            "scope": scope,
+        })
+
+    order = {"custom": 0, "servant": 1, "figure": 2}
+    entries.sort(key=lambda e: (order.get(e["kind"], 9), e["source"].casefold()))
+    return {
+        "target_lang": target_lang,
+        "lang_key": lang_key,
+        "glossary_file": str(fgo_quotes.GLOSSARY_FILE),
+        "counts": counts,
+        "total": len(entries),
+        "entries": entries,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_json(self, payload: dict, status: int = 200):
+    def _send_json(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -143,11 +362,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_html(self, html: str):
-        body = html.encode("utf-8")
+    def _send_static(self, filename: str, content_type: str) -> None:
+        file_path = WEB_DIR / filename
+        if not file_path.exists() or not file_path.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND, f"Missing web asset: {filename}")
+            return
+        body = file_path.read_bytes()
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
 
@@ -156,12 +380,13 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length > 0 else b"{}"
         return json.loads(raw.decode("utf-8"))
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
 
-        if parsed.path == "/":
-            self._send_html(HTML_PAGE)
+        if parsed.path in STATIC_FILES:
+            filename, content_type = STATIC_FILES[parsed.path]
+            self._send_static(filename, content_type)
             return
 
         if parsed.path == "/api/init":
@@ -177,8 +402,77 @@ class Handler(BaseHTTPRequestHandler):
                 "output_files": list_output_files(),
                 "output_dir": str(OUTPUT_DIR),
                 "profiles_dir": str(fgo_quotes.PROFILES_DIR),
+                "glossary_file": str(fgo_quotes.GLOSSARY_FILE),
                 "status": STATE.snapshot(0),
             })
+            return
+
+        if parsed.path == "/api/updates":
+            is_offline = _parse_bool_qs(qs, "offline", default=bool(load_settings().get("offline", False)))
+            if is_offline:
+                self._send_json({"updates": {}, "offline": True})
+                return
+            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip()
+            updates = fgo_quotes.check_atlas_updates(cache_dir)
+            self._send_json({"updates": updates})
+            return
+
+        if parsed.path == "/api/cache/stats":
+            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip() or str(HERE / ".fgo_cache")
+            self._send_json(_collect_cache_stats(cache_dir))
+            return
+
+        if parsed.path == "/api/face":
+            face_url = (qs.get("url") or [""])[0].strip()
+            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip() or str(HERE / ".fgo_cache")
+            region_hint = (qs.get("region") or [""])[0].strip()
+            is_offline = _parse_bool_qs(qs, "offline", default=bool(load_settings().get("offline", False)))
+            dest, err = _resolve_face_target(face_url, cache_dir, region_hint)
+            if err or dest is None:
+                self._send_json({"error": err or "Invalid face URL."}, status=400)
+                return
+            if dest.exists() and dest.is_file():
+                try:
+                    img_bytes = dest.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(img_bytes)))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                    return
+                except OSError:
+                    pass
+            if is_offline:
+                self.send_error(HTTPStatus.NOT_FOUND, "Face thumbnail not cached (offline mode)")
+                return
+            try:
+                resp = fgo_quotes._get_session().get(face_url, timeout=15)
+                if resp.status_code != 200 or not resp.content:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Face thumbnail unavailable")
+                    return
+                img_bytes = resp.content
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_name(f"{dest.name}.{threading.get_ident()}.tmp")
+                tmp.write_bytes(img_bytes)
+                try:
+                    os.replace(tmp, dest)
+                except OSError:
+                    tmp.unlink(missing_ok=True)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(img_bytes)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(img_bytes)
+            except Exception:  # noqa: BLE001
+                self.send_error(HTTPStatus.NOT_FOUND, "Could not fetch face thumbnail")
+            return
+
+        if parsed.path == "/api/glossary":
+            target_lang = (qs.get("target_lang") or ["en"])[0].strip() or "en"
+            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip()
+            self._send_json(_build_glossary_payload(cache_dir, target_lang))
             return
 
         if parsed.path == "/api/status":
@@ -212,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
                     row = dict(jp_lookup[sid_s])
                     row["jp_only"] = True
                 else:
-                    row = {"id": sid_s, "name": f"Servant {sid_s}", "className": "?", "name_en": "", "jp_only": False}
+                    row = {"id": sid_s, "name": f"Servant {sid_s}", "className": "?", "name_en": "", "face": "", "rarity": 0, "jp_only": False}
                 resolved.append(row)
             self._send_json({"profile": data, "resolved_servants": resolved})
             return
@@ -251,22 +545,61 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": f"Invalid JSON: {err}"}, status=400)
             return
 
+        if parsed.path == "/api/settings":
+            updated = save_settings(
+                region=body.get("region") if isinstance(body.get("region"), str) else None,
+                cache_dir=body.get("cache_dir") if isinstance(body.get("cache_dir"), str) else None,
+                out_file=body.get("out_file") if isinstance(body.get("out_file"), str) else None,
+                offline=bool(body["offline"]) if "offline" in body else None,
+            )
+            self._send_json({"settings": updated})
+            return
+
+        if parsed.path == "/api/cache/clear-translations":
+            cache_dir = (body.get("cache_dir") or str(HERE / ".fgo_cache")).strip() or str(HERE / ".fgo_cache")
+            tr_dir = (Path(cache_dir).resolve() / "translations").resolve()
+            removed_files = 0
+            removed_bytes = 0
+            if tr_dir.exists() and tr_dir.is_dir():
+                for p in list(tr_dir.glob("*.json")):
+                    if not p.is_file() or p.resolve().parent != tr_dir:
+                        continue
+                    try:
+                        sz = p.stat().st_size
+                        p.unlink(missing_ok=True)
+                        removed_files += 1
+                        removed_bytes += sz
+                    except OSError:
+                        pass
+            STATE.append_log(
+                f"[cache] Cleared translation cache ({removed_files} file(s), {removed_bytes / 1024:.1f} KB)."
+            )
+            self._send_json({
+                "cleared_files": removed_files,
+                "cleared_bytes": removed_bytes,
+                "stats": _collect_cache_stats(cache_dir),
+            })
+            return
+
         if parsed.path == "/api/search/servants":
             q = (body.get("query") or "").strip()
             region = body.get("region") or "NA"
             cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
-            refresh = bool(body.get("refresh", False))
+            offline = bool(body.get("offline", False))
+            refresh = False if offline else bool(body.get("refresh", False))
             include_jp = bool(body.get("include_jp", False))
             if not q:
                 self._send_json({"rows": [], "message": "Enter a servant name, class, or ID."})
                 return
             try:
                 rows = fgo_quotes.find_servant_records(
-                    region, q, cache_dir, refresh, include_jp=include_jp, log_fn=STATE.append_log
+                    region, q, cache_dir, refresh, include_jp=include_jp,
+                    log_fn=STATE.append_log, offline=offline,
                 )
                 jp_cnt = sum(1 for r in rows if r.get("jp_only"))
                 extra = f" (including {jp_cnt} JP-only)" if jp_cnt else ""
-                self._send_json({"rows": rows, "message": f"Found {len(rows)} servant(s) in {region}{extra}."})
+                off_note = " [offline]" if offline else ""
+                self._send_json({"rows": rows, "message": f"Found {len(rows)} servant(s) in {region}{extra}{off_note}."})
             except Exception as err:  # noqa: BLE001
                 self._send_json({"error": str(err)}, status=500)
             return
@@ -275,7 +608,8 @@ class Handler(BaseHTTPRequestHandler):
             q = (body.get("query") or "").strip()
             region = body.get("region") or "NA"
             cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
-            rows, msg = fgo_quotes.search_figure_records(region, q, cache_dir)
+            offline = bool(body.get("offline", False))
+            rows, msg = fgo_quotes.search_figure_records(region, q, cache_dir, offline=offline)
             self._send_json({"rows": rows, "message": msg})
             return
 
@@ -318,10 +652,12 @@ class Handler(BaseHTTPRequestHandler):
                 base = prof_slug or (servant_ids[0] if servant_ids else "quotes")
                 out = str(OUTPUT_DIR / f"{base}_{region}.txt")
 
+            offline = bool(body.get("offline", False))
             config = fgo_quotes.ExtractionConfig(
                 region=region,
                 cache_dir=cache_dir,
-                refresh_metadata=bool(body.get("refresh", False)),
+                refresh_metadata=False if offline else bool(body.get("refresh", False)),
+                offline=offline,
                 profile=prof_slug,
                 save_profile=bool(prof_slug),
                 servant_ids=servant_ids,
@@ -335,6 +671,8 @@ class Handler(BaseHTTPRequestHandler):
                 voice_form=(body.get("voice_form") or "").strip(),
                 include_offscreen=bool(body.get("include_offscreen", True)),
                 promote_same_script=bool(body.get("promote", False)),
+                group_by_chapter=bool(body.get("group_by_chapter", False)),
+                deduplicate=bool(body.get("deduplicate", False)),
                 include_jp_catchup=bool(body.get("include_jp_catchup", False)),
                 translate_engine=body.get("translate_engine") or "google",
                 translate_api_key=body.get("translate_api_key") or "",
@@ -345,11 +683,12 @@ class Handler(BaseHTTPRequestHandler):
                 include_source=bool(body.get("include_source", False)),
             )
 
-            save_settings(region, cache_dir, out)
+            save_settings(region, cache_dir, out, offline)
             STATE.reset_for("extraction")
             STATE.last_out = out
             catchup_txt = " + JP catch-up" if (config.include_jp_catchup and region != "JP") else ""
-            STATE.append_log(f"[app] Starting {region}{catchup_txt} extraction -> {out}")
+            off_txt = " [offline]" if offline else ""
+            STATE.append_log(f"[app] Starting {region}{catchup_txt}{off_txt} extraction -> {out}")
 
             def work():
                 try:
@@ -371,6 +710,101 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"started": True, "out": out})
             return
 
+        if parsed.path == "/api/batch":
+            if STATE.running:
+                self._send_json({"error": "A job is already running."}, status=409)
+                return
+            raw_profiles = [str(p).strip() for p in (body.get("profiles") or []) if str(p).strip()]
+            valid_profiles = [p for p in raw_profiles if fgo_quotes.profile_path(p).exists()]
+            if not valid_profiles:
+                self._send_json({"error": "Select at least one saved profile for Batch Run."}, status=400)
+                return
+            region = body.get("region") or "NA"
+            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
+            offline = bool(body.get("offline", False))
+            refresh = False if offline else bool(body.get("refresh", False))
+            tr_engine = body.get("translate_engine") or "google"
+            tr_api_key = body.get("translate_api_key") or ""
+            tr_llm_url = body.get("translate_llm_url") or "http://localhost:11434/v1"
+            tr_llm_model = body.get("translate_llm_model") or "llama3.1"
+            tr_bilingual = bool(body.get("translate_bilingual", False))
+
+            save_settings(region=region, cache_dir=cache_dir, offline=offline)
+            STATE.reset_for("batch")
+            off_txt = " [offline]" if offline else ""
+            STATE.append_log(f"[batch] Starting {len(valid_profiles)} profile(s) in {region}{off_txt}: {', '.join(valid_profiles)}")
+
+            def work():
+                ok_count = 0
+                total_p = len(valid_profiles)
+                try:
+                    for idx, prof_name in enumerate(valid_profiles, 1):
+                        if STATE.cancel_event.is_set():
+                            raise fgo_quotes.CancelledError("Batch cancelled by user.")
+                        prof = fgo_quotes.load_profile(prof_name, log_fn=STATE.append_log)
+                        if "voice_myroom" in prof or "voice_battle" in prof:
+                            v_myroom = bool(prof.get("voice_myroom", False))
+                            v_battle = bool(prof.get("voice_battle", False))
+                        else:
+                            v_legacy = bool(prof.get("voice_lines", True))
+                            v_myroom = v_legacy
+                            v_battle = v_legacy
+                        out_p = str(OUTPUT_DIR / f"{prof_name}_{region}.txt")
+                        cfg = fgo_quotes.ExtractionConfig(
+                            region=region,
+                            cache_dir=cache_dir,
+                            refresh_metadata=bool(refresh and idx == 1),
+                            offline=offline,
+                            profile=prof_name,
+                            save_profile=False,
+                            servant_ids=[str(x) for x in (prof.get("servant_ids") or [])],
+                            chara_ids=[str(x) for x in (prof.get("chara_ids") or [])],
+                            exclude_chara_ids=[str(x) for x in (prof.get("exclude_chara_ids") or [])],
+                            exclude_names=list(prof.get("exclude_names") or []),
+                            aliases=list(prof.get("aliases") or []),
+                            story_figures=prof.get("story_figures") or "auto",
+                            voice_myroom=v_myroom,
+                            voice_battle=v_battle,
+                            voice_form=str(prof.get("voice_form") or ""),
+                            include_offscreen=bool(prof.get("include_offscreen", True)),
+                            promote_same_script=bool(prof.get("promote_same_script", False)),
+                            group_by_chapter=bool(prof.get("group_by_chapter", False)),
+                            deduplicate=bool(prof.get("deduplicate", False)),
+                            include_jp_catchup=bool(prof.get("include_jp_catchup", False)),
+                            translate_engine=tr_engine,
+                            translate_api_key=tr_api_key,
+                            translate_llm_url=tr_llm_url,
+                            translate_llm_model=tr_llm_model,
+                            translate_bilingual=tr_bilingual,
+                            out=out_p,
+                            include_source=bool(prof.get("include_source", False)),
+                        )
+                        STATE.append_log(f"[batch {idx}/{total_p}] Running '{prof_name}' -> {out_p}")
+                        try:
+                            fgo_quotes.run_extraction(
+                                cfg,
+                                on_log=STATE.append_log,
+                                on_progress=lambda c, t, st, p=prof_name, i=idx: STATE.set_progress(c, t, f"Batch {i}/{total_p} ({p}) {st}"),
+                                cancel_event=STATE.cancel_event,
+                            )
+                            STATE.last_out = out_p
+                            ok_count += 1
+                        except fgo_quotes.CancelledError:
+                            raise
+                        except Exception as per_err:  # noqa: BLE001
+                            STATE.append_log(f"[batch error] '{prof_name}': {type(per_err).__name__}: {per_err}")
+                    STATE.finish(f"Finished batch ({ok_count}/{total_p} succeeded).")
+                except fgo_quotes.CancelledError:
+                    STATE.append_log(f"[batch] Cancelled after {ok_count}/{total_p} profile(s).")
+                    STATE.finish("Cancelled.")
+                except Exception as err:  # noqa: BLE001
+                    STATE.append_log(f"[error] {type(err).__name__}: {err}")
+                    STATE.finish(f"Error: {err}")
+
+            threading.Thread(target=work, daemon=True).start()
+            self._send_json({"started": True, "profiles": valid_profiles})
+            return
+
         if parsed.path == "/api/translate":
             if STATE.running:
                 self._send_json({"error": "A job is already running."}, status=409)
@@ -387,11 +821,17 @@ class Handler(BaseHTTPRequestHandler):
             llm_model = body.get("llm_model") or "llama3.1"
             bilingual = bool(body.get("bilingual", False))
             translate_speakers = bool(body.get("translate_speakers", True))
+            offline = bool(body.get("offline", False))
             lang_tag = fgo_quotes.slugify(target_lang)
-            out_path = (body.get("output_path") or "").strip() or fgo_quotes.sibling_file(input_path, f"_{lang_tag}")
+            out_path: str = (
+                (body.get("output_path") or "").strip()
+                or fgo_quotes.sibling_file(input_path, f"_{lang_tag}")
+                or f"{input_path}_{lang_tag}.txt"
+            )
 
             STATE.reset_for("translation")
-            STATE.append_log(f"[translate] Starting {engine} translation ({target_lang}) of {Path(input_path).name} -> {Path(out_path).name}")
+            off_txt = " [offline]" if offline else ""
+            STATE.append_log(f"[translate] Starting {engine} translation ({target_lang}){off_txt} of {Path(input_path).name} -> {Path(out_path).name}")
 
             def work():
                 try:
@@ -409,6 +849,7 @@ class Handler(BaseHTTPRequestHandler):
                         on_log=STATE.append_log,
                         on_progress=STATE.set_progress,
                         cancel_event=STATE.cancel_event,
+                        offline=offline,
                     )
                     STATE.last_translated = res["out"]
                     STATE.finish("Finished translation.")
@@ -423,6 +864,50 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"started": True, "out": out_path})
             return
 
+        if parsed.path == "/api/glossary/set":
+            src = unicodedata.normalize("NFKC", str(body.get("source") or "")).strip()
+            dst = str(body.get("target") or "").strip()
+            target_lang = (body.get("target_lang") or "en").strip() or "en"
+            scope = (body.get("scope") or "lang").strip()
+            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
+            if not src or not dst:
+                self._send_json({"error": "Enter both a source term and a preferred translation."}, status=400)
+                return
+            lang_key = fgo_quotes._lang_spec(target_lang)["google"]
+            bucket_key = "*" if scope == "*" else lang_key
+            user_all = fgo_quotes.load_user_glossary()
+            user_all.setdefault(bucket_key, {})[src] = dst
+            fgo_quotes.save_user_glossary(user_all)
+            STATE.append_log(f"[glossary] Saved custom override ({bucket_key}): {src} -> {dst}")
+            self._send_json(_build_glossary_payload(cache_dir, target_lang))
+            return
+
+        if parsed.path == "/api/glossary/delete":
+            src = unicodedata.normalize("NFKC", str(body.get("source") or "")).strip()
+            raw_key = str(body.get("raw_key") or src).strip()
+            scope = str(body.get("scope") or "").strip()
+            target_lang = (body.get("target_lang") or "en").strip() or "en"
+            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
+            lang_key = fgo_quotes._lang_spec(target_lang)["google"]
+            user_all = fgo_quotes.load_user_glossary()
+            buckets = [scope] if scope else [lang_key, "*"]
+            removed = False
+            for bkey in buckets:
+                bucket = user_all.get(bkey)
+                if not isinstance(bucket, dict):
+                    continue
+                for k in list(bucket.keys()):
+                    if k == raw_key or unicodedata.normalize("NFKC", k).strip() == src:
+                        del bucket[k]
+                        removed = True
+                if not bucket:
+                    user_all.pop(bkey, None)
+            if removed:
+                fgo_quotes.save_user_glossary(user_all)
+                STATE.append_log(f"[glossary] Removed custom override: {src}")
+            self._send_json(_build_glossary_payload(cache_dir, target_lang))
+            return
+
         if parsed.path == "/api/cancel":
             STATE.cancel_event.set()
             STATE.append_log("[app] Cancellation requested...")
@@ -431,6 +916,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/open":
             path = (body.get("path") or "").strip()
+            if path:
+                try:
+                    resolved = Path(path).resolve()
+                    if resolved == fgo_quotes.GLOSSARY_FILE.resolve() and not resolved.exists():
+                        resolved.write_text("{}\n", encoding="utf-8")
+                        STATE.append_log(f"[glossary] Created empty glossary file: {resolved}")
+                except OSError:
+                    pass
             ok = open_path(path)
             if not ok:
                 self._send_json({"error": f"Path does not exist yet: {path}"}, status=404)
@@ -441,847 +934,12 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/shutdown":
             STATE.cancel_event.set()
             self._send_json({"bye": True})
-            threading.Thread(target=lambda: SERVER_REF["server"].shutdown(), daemon=True).start()
+            srv = SERVER_REF.get("server")
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
-
-
-HTML_PAGE = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>FGO Quote Parser</title>
-<style>
-  :root {
-    --bg: #0f1218; --panel: #171c26; --panel2: #1f2634; --border: #2c3547;
-    --text: #e6ecf5; --muted: #93a0b8; --accent: #4e8cff; --accent-h: #6ba0ff;
-    --green: #38b87c; --red: #e05263; --amber: #e6a844;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg); color: var(--text); font-size: 14px;
-  }
-  header {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
-    position: sticky; top: 0; z-index: 10;
-  }
-  .brand { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
-  .pill { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--panel2); color: var(--muted); border: 1px solid var(--border); }
-  .badge-jp { font-size: 10.5px; padding: 1px 6px; border-radius: 99px; background: #3b2d14; color: #ffcf75; border: 1px solid #8a6220; margin-left: 5px; font-weight: 600; }
-  .tabs { display: flex; gap: 6px; }
-  .tab {
-    background: transparent; color: var(--muted); border: 1px solid transparent;
-    padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600;
-  }
-  .tab.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
-  .tab:hover { color: var(--text); }
-  main { max-width: 1360px; margin: 0 auto; padding: 16px 20px 32px; }
-  .panel {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 14px; margin-bottom: 14px;
-  }
-  .panel h3 { margin: 0 0 10px; font-size: 14px; color: var(--text); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .grid-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
-  @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
-  .row:last-child { margin-bottom: 0; }
-  label.field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 140px; font-size: 12px; color: var(--muted); }
-  input[type="text"], input[type="password"], select {
-    background: var(--bg); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 7px 10px; font-size: 13px; width: 100%;
-  }
-  input:focus, select:focus { outline: none; border-color: var(--accent); }
-  button {
-    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 7px 12px; cursor: pointer; font-size: 13px; font-weight: 500;
-  }
-  button:hover:not(:disabled) { border-color: var(--accent); }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  button.primary:hover:not(:disabled) { background: var(--accent-h); }
-  button.danger { background: #3b1d24; border-color: var(--red); color: #ffadb7; }
-  button.small { padding: 4px 8px; font-size: 12px; }
-  .check { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; cursor: pointer; }
-  .check input { width: auto; accent-color: var(--accent); }
-  .catchup-box {
-    background: #142033; border: 1px solid #2b456e; border-radius: 8px;
-    padding: 9px 11px; margin: 8px 0;
-  }
-  .subtabs { display: flex; gap: 6px; margin-bottom: 10px; }
-  .subtab { font-size: 12px; padding: 5px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
-  .subtab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-  .table-wrap { max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1d2330; }
-  th { position: sticky; top: 0; background: var(--panel2); color: var(--muted); font-weight: 600; }
-  tr:hover td { background: #161d2b; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; min-height: 36px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
-  .chip {
-    display: inline-flex; align-items: center; gap: 6px; background: #1e2d47; border: 1px solid #35507d;
-    color: #dbe8ff; padding: 4px 8px; border-radius: 99px; font-size: 12px;
-  }
-  .chip button { background: transparent; border: none; color: #9ec0ff; padding: 0 2px; font-weight: 700; cursor: pointer; }
-  .hint { font-size: 11.5px; color: var(--muted); }
-  .progress-wrap { background: var(--bg); border: 1px solid var(--border); border-radius: 99px; height: 10px; overflow: hidden; margin: 8px 0 6px; }
-  .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.2s; }
-  pre.log, pre.viewer {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px;
-    font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; line-height: 1.45;
-    overflow: auto; margin: 0; white-space: pre-wrap; word-break: break-word;
-  }
-  pre.log { height: 170px; }
-  pre.viewer { height: 520px; }
-  .hidden { display: none !important; }
-  .toast {
-    position: fixed; bottom: 18px; right: 20px; background: var(--panel2); border: 1px solid var(--accent);
-    color: var(--text); padding: 10px 14px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
-    font-size: 13px; z-index: 99;
-  }
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">
-    <span>FGO Quote Parser</span>
-    <span class="pill" id="header-status">Ready</span>
-  </div>
-  <div class="tabs">
-    <button class="tab active" onclick="switchTab('extract', this)">1. Extract</button>
-    <button class="tab" onclick="switchTab('translate', this)">2. Translate</button>
-    <button class="tab" onclick="switchTab('viewer', this)">3. Read & Search Files</button>
-  </div>
-  <button class="small" onclick="quitApp()" title="Stop the local server">Quit</button>
-</header>
-
-<main>
-  <!-- Top global bar -->
-  <div class="panel">
-    <div class="row">
-      <label class="field" style="max-width:110px">Region
-        <select id="region" onchange="onRegionChange()"></select>
-      </label>
-      <label class="field">Cache folder
-        <input type="text" id="cache_dir" />
-      </label>
-      <label class="check" style="margin-top:16px">
-        <input type="checkbox" id="refresh" /> Re-download metadata
-      </label>
-      <button style="margin-top:14px" onclick="openPath('output_dir')">Open Output Folder</button>
-    </div>
-  </div>
-
-  <!-- TAB 1: EXTRACT -->
-  <section id="tab-extract">
-    <div class="grid-2">
-      <!-- Left: Search + Selection -->
-      <div>
-        <div class="panel">
-          <h3>
-            <span>Find Characters</span>
-            <span class="hint" id="search-msg">Search servants or NPC figure IDs (works across languages)</span>
-          </h3>
-          <div class="subtabs">
-            <button class="subtab active" id="sub-servants" onclick="setSearchMode('servants')">Find Servant</button>
-            <button class="subtab" id="sub-figures" onclick="setSearchMode('figures')">Find NPC / Figure ID</button>
-          </div>
-          <div class="row">
-            <input type="text" id="search-q" placeholder="e.g. Morgan, Olga, 4000100..." onkeydown="if(event.key==='Enter') doSearch()" />
-            <button class="primary" onclick="doSearch()">Search</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead id="search-head"></thead>
-              <tbody id="search-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="panel">
-          <h3>
-            <span>Selected Servants (merged into one run)</span>
-            <button class="small" onclick="clearSelected()">Clear all</button>
-          </h3>
-          <div class="chips" id="selected-chips"></div>
-          <div class="hint" style="margin-top:6px">
-            Tip: In <b>Find NPC / Figure ID</b>, you can search in English even when Region is <b>JP</b> (cross-references cached regions + auto-translates your search term).
-          </div>
-        </div>
-      </div>
-
-      <!-- Right: Options + Profiles + Run -->
-      <div>
-        <div class="panel">
-          <h3>Options</h3>
-          <label class="check"><input type="checkbox" id="voice_myroom" checked /> Include My Room voice lines (Bond, conversations, level-up)</label>
-          <label class="check"><input type="checkbox" id="voice_battle" checked /> Include Battle voice lines (Attacks, skills, Noble Phantasms)</label>
-          <label class="check"><input type="checkbox" id="include_offscreen" checked /> Include off-screen dialogue (quotes without on-screen sprite)</label>
-          <label class="check"><input type="checkbox" id="promote" /> Promote uncertain lines from scripts with confirmed lines</label>
-          <label class="check"><input type="checkbox" id="include_source" /> Include source tags in output files (for debugging)</label>
-
-          <div class="catchup-box" id="catchup-wrap">
-            <label class="check" style="margin:0;font-weight:600">
-              <input type="checkbox" id="include_jp_catchup" onchange="onCatchupToggle()" />
-              <span id="catchup-label">Merge JP-only scripts (auto-translated to English)</span>
-            </label>
-            <div class="hint" style="margin-top:4px">
-              Keeps all official <b id="catchup-reg">NA</b> lines as your base, then appends & translates only newer JP scripts not yet released on this server. Uses the engine/keys from the <b>Translate</b> tab.
-            </div>
-          </div>
-
-          <div class="row" style="margin-top:8px">
-            <span class="hint" style="min-width:115px">Story-only figures:</span>
-            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="auto" checked /> auto</label>
-            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="all" /> all</label>
-            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="none" /> none</label>
-          </div>
-
-          <div class="row" style="margin-top:8px">
-            <label class="field">Voice form filter <input type="text" id="voice_form" placeholder="e.g. Morgan, Stage 3, or 2" /></label>
-            <label class="field">Force figure IDs <input type="text" id="force_ids" placeholder="e.g. 98005000 1098334800" /></label>
-          </div>
-          <div class="row">
-            <label class="field">Exclude figure IDs <input type="text" id="exclude_ids" placeholder="space or comma separated" /></label>
-            <label class="field">Exclude names <input type="text" id="exclude_names" placeholder="e.g. Summer Lion King, Aesc" /></label>
-          </div>
-          <div class="row">
-            <label class="field">Extra aliases (comma separated) <input type="text" id="aliases" placeholder="e.g. オルガマリー, 所長" /></label>
-          </div>
-        </div>
-
-        <div class="panel">
-          <h3>Profiles</h3>
-          <div class="row">
-            <select id="profile-select" style="flex:1"></select>
-            <button onclick="loadProfile()">Load</button>
-            <button onclick="saveProfile()">Save</button>
-            <button onclick="newProfile()">+ New</button>
-            <button class="danger" onclick="deleteProfile()">Delete</button>
-            <button onclick="openPath('profiles_dir')">Folder</button>
-          </div>
-        </div>
-
-        <div class="panel">
-          <h3>Output & Run</h3>
-          <div class="row">
-            <input type="text" id="out_file" placeholder="output/character_NA.txt" />
-          </div>
-          <div class="row">
-            <button class="primary" id="btn-run" onclick="runExtraction()">▶ Run Extraction</button>
-            <button class="danger" id="btn-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
-            <button onclick="viewSibling('')">Quotes</button>
-            <button onclick="viewSibling('_review')">Review</button>
-            <button onclick="viewSibling('_report')">Report</button>
-            <button onclick="viewSibling('_voices')">Voices</button>
-          </div>
-          <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
-          <div class="hint" id="progress-text">Ready.</div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 2: TRANSLATE -->
-  <section id="tab-translate" class="hidden">
-    <div class="panel">
-      <h3>Auto-Translate Extracted File (Also Configures JP Catch-Up Engine)</h3>
-      <div class="row">
-        <label class="field">File to translate (from output/)
-          <select id="tr-file"></select>
-        </label>
-        <label class="field" style="max-width:200px">Target Language
-          <select id="tr-lang"></select>
-        </label>
-        <label class="field" style="max-width:260px">Translation Engine
-          <select id="tr-engine" onchange="onEngineChange()">
-            <option value="google">Google Translate (Free — no API key)</option>
-            <option value="deepl">DeepL API (Free Developer 1M chars / Pro)</option>
-            <option value="llm">Local AI / OpenAI-Compatible (Ollama, LM Studio)</option>
-          </select>
-        </label>
-      </div>
-
-      <div id="tr-deepl-box" class="row hidden">
-        <label class="field">DeepL API Key (stored only in your browser, never committed to GitHub)
-          <input type="password" id="tr-deepl-key" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx" oninput="localStorage.setItem('fgo_deepl_key', this.value)" />
-        </label>
-      </div>
-
-      <div id="tr-llm-box" class="row hidden">
-        <label class="field">Base URL
-          <input type="text" id="tr-llm-url" value="http://localhost:11434/v1" oninput="localStorage.setItem('fgo_llm_url', this.value)" />
-        </label>
-        <label class="field" style="max-width:220px">Model Name
-          <input type="text" id="tr-llm-model" value="llama3.1" oninput="localStorage.setItem('fgo_llm_model', this.value)" />
-        </label>
-        <label class="field" style="max-width:240px">API Key (optional for Ollama)
-          <input type="password" id="tr-llm-key" placeholder="optional" oninput="localStorage.setItem('fgo_llm_key', this.value)" />
-        </label>
-      </div>
-
-      <div class="row">
-        <label class="check" style="margin:0"><input type="checkbox" id="tr-speakers" checked /> Translate speaker names</label>
-        <label class="check" style="margin:0"><input type="checkbox" id="tr-bilingual" /> Bilingual output (keep original line above translation)</label>
-      </div>
-
-      <div class="row" style="margin-top:10px">
-        <button class="primary" id="btn-tr-run" onclick="runTranslate()">🌐 Start Translation</button>
-        <button class="danger" id="btn-tr-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
-        <button onclick="openLastTranslated()">Open Translated File</button>
-      </div>
-      <div class="progress-wrap"><div class="progress-bar" id="tr-progress-bar"></div></div>
-      <div class="hint" id="tr-progress-text">Translations are cached locally in .fgo_cache/translations/ so re-runs skip already-translated lines.</div>
-    </div>
-  </section>
-
-  <!-- TAB 3: VIEWER -->
-  <section id="tab-viewer" class="hidden">
-    <div class="panel">
-      <h3>
-        <span>Read & Filter Output Files</span>
-        <span class="hint" id="viewer-meta">Select a file below</span>
-      </h3>
-      <div class="row">
-        <select id="viewer-select" style="flex:1" onchange="loadViewerFile(this.value)"></select>
-        <input type="text" id="viewer-filter" style="max-width:280px" placeholder="Filter lines..." oninput="renderViewer()" />
-        <button onclick="openPath('viewer')">Open in Notepad</button>
-        <button onclick="copyViewer()">Copy</button>
-      </div>
-      <pre class="viewer" id="viewer-box"></pre>
-    </div>
-  </section>
-
-  <!-- Shared Log -->
-  <div class="panel">
-    <h3>
-      <span>Activity Log</span>
-      <button class="small" onclick="document.getElementById('log-box').textContent=''">Clear</button>
-    </h3>
-    <pre class="log" id="log-box"></pre>
-  </div>
-</main>
-
-<div id="toast" class="toast hidden"></div>
-
-<script>
-const S = {
-  searchMode: 'servants',
-  searchRows: [],
-  selected: {},
-  logCursor: 0,
-  outputDir: '',
-  profilesDir: '',
-  regionLang: {},
-  outputFiles: [],
-  lastTranslated: '',
-  viewerFullLines: [],
-  viewerPath: '',
-};
-
-function esc(s) {
-  const amp = String.fromCharCode(38);
-  return String(s ?? '').replace(/[&<>"']/g, c => ({
-    '&': amp + 'amp;',
-    '<': amp + 'lt;',
-    '>': amp + 'gt;',
-    '"': amp + 'quot;',
-    "'": amp + '#39;'
-  }[c]));
-}
-
-function toast(msg) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.classList.remove('hidden');
-  clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.add('hidden'), 3400);
-}
-
-async function api(url, body) {
-  const opts = body !== undefined
-    ? { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) }
-    : { method: 'GET' };
-  const res = await fetch(url, opts);
-  const data = await res.json();
-  if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
-}
-
-function switchTab(name, btn) {
-  ['extract', 'translate', 'viewer'].forEach(t => {
-    document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
-  });
-  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-  if (btn) btn.classList.add('active');
-}
-
-function setSearchMode(mode) {
-  S.searchMode = mode;
-  document.getElementById('sub-servants').classList.toggle('active', mode === 'servants');
-  document.getElementById('sub-figures').classList.toggle('active', mode === 'figures');
-  document.getElementById('search-q').placeholder = mode === 'servants'
-    ? 'e.g. Morgan, Olga, 4000100...'
-    : 'e.g. olga, President, 98005000, オルガマリー...';
-  S.searchRows = [];
-  renderSearchTable();
-}
-
-function updateCatchupUI() {
-  const region = document.getElementById('region').value;
-  const info = S.regionLang[region] || { code: 'en', label: 'English' };
-  const wrap = document.getElementById('catchup-wrap');
-  wrap.classList.toggle('hidden', region === 'JP');
-  document.getElementById('catchup-label').textContent =
-    `Merge JP-only scripts (auto-translated to ${info.label})`;
-  document.getElementById('catchup-reg').textContent = region;
-
-  // Keep Translate tab default target language aligned with the selected non-JP region
-  if (region !== 'JP') {
-    const trLang = document.getElementById('tr-lang');
-    if ([...trLang.options].some(o => o.value === info.code)) {
-      trLang.value = info.code;
-    }
-  }
-}
-
-function onRegionChange() {
-  const region = document.getElementById('region').value;
-  const outEl = document.getElementById('out_file');
-  if (outEl.value) {
-    outEl.value = outEl.value.replace(/_(NA|JP|KR|TW|CN)(\.txt)$/i, `_${region}$2`);
-  }
-  updateCatchupUI();
-}
-
-function onCatchupToggle() {
-  if (S.searchMode === 'servants' && document.getElementById('search-q').value.trim()) {
-    doSearch();
-  }
-}
-
-async function doSearch() {
-  const q = document.getElementById('search-q').value.trim();
-  if (!q) return;
-  document.getElementById('search-msg').textContent = 'Searching...';
-  try {
-    const endpoint = S.searchMode === 'servants' ? '/api/search/servants' : '/api/search/figures';
-    const data = await api(endpoint, {
-      query: q,
-      region: document.getElementById('region').value,
-      cache_dir: document.getElementById('cache_dir').value,
-      refresh: document.getElementById('refresh').checked,
-      include_jp: document.getElementById('include_jp_catchup').checked,
-    });
-    S.searchRows = data.rows || [];
-    document.getElementById('search-msg').textContent = data.message || '';
-    renderSearchTable();
-  } catch (err) {
-    document.getElementById('search-msg').textContent = err.message;
-    toast(err.message);
-  }
-}
-
-function renderSearchTable() {
-  const head = document.getElementById('search-head');
-  const body = document.getElementById('search-body');
-  if (S.searchMode === 'servants') {
-    head.innerHTML = '<tr><th>ID</th><th>No.</th><th>Class</th><th>Name</th><th></th></tr>';
-    body.innerHTML = S.searchRows.map((r, i) => `
-      <tr ondblclick="addServant(${i})">
-        <td><code>${esc(r.id)}</code></td>
-        <td>${esc(r.collectionNo)}</td>
-        <td>${esc(r.className)}</td>
-        <td>
-          ${esc(r.name)}${r.name_en ? ` <span class="hint">(${esc(r.name_en)})</span>` : ''}
-          ${r.jp_only ? '<span class="badge-jp">JP only</span>' : ''}
-        </td>
-        <td><button class="small" onclick="addServant(${i})">+ Add</button></td>
-      </tr>`).join('');
-  } else {
-    head.innerHTML = '<tr><th>Figure ID</th><th>Uses</th><th>Bound Names (Active + Cross-Region)</th><th></th></tr>';
-    body.innerHTML = S.searchRows.map(r => `
-      <tr>
-        <td><code>${esc(r.id)}</code></td>
-        <td>${esc(r.total)}</td>
-        <td>${esc(r.names)}</td>
-        <td><button class="small" onclick="addForceId('${esc(r.id)}')">+ Force ID</button></td>
-      </tr>`).join('');
-  }
-}
-
-function addServant(idx) {
-  const r = S.searchRows[idx];
-  if (!r) return;
-  S.selected[r.id] = r;
-  renderSelected();
-}
-
-function addForceId(fid) {
-  const el = document.getElementById('force_ids');
-  const existing = el.value.replace(/,/g, ' ').split(/\s+/).filter(Boolean);
-  if (!existing.includes(fid)) {
-    existing.push(fid);
-    el.value = existing.join(' ');
-    toast(`Added figure ID ${fid} to Force figure IDs.`);
-  }
-}
-
-function removeServant(id) {
-  delete S.selected[id];
-  renderSelected();
-}
-
-function clearSelected() {
-  S.selected = {};
-  renderSelected();
-}
-
-function renderSelected() {
-  const box = document.getElementById('selected-chips');
-  const items = Object.values(S.selected);
-  if (!items.length) {
-    box.innerHTML = '<span class="hint">No servants selected.</span>';
-    return;
-  }
-  box.innerHTML = items.map(r => `
-    <span class="chip">
-      ${esc(r.id)} — ${esc(r.name_en || r.name)} [${esc(r.className)}]${r.jp_only ? '<span class="badge-jp">JP</span>' : ''}
-      <button onclick="removeServant('${esc(r.id)}')" title="Remove">×</button>
-    </span>`).join('');
-}
-
-function getStoryMode() {
-  const el = document.querySelector('input[name="story_mode"]:checked');
-  return el ? el.value : 'auto';
-}
-function setStoryMode(val) {
-  const el = document.querySelector(`input[name="story_mode"][value="${val || 'auto'}"]`);
-  if (el) el.checked = true;
-}
-
-function fillProfileList(profiles, keepValue) {
-  const sel = document.getElementById('profile-select');
-  const cur = keepValue !== undefined ? keepValue : sel.value;
-  sel.innerHTML = '<option value="">(no profile selected)</option>' +
-    profiles.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
-  if (profiles.includes(cur)) sel.value = cur;
-}
-
-function fillOutputLists(files) {
-  S.outputFiles = files || [];
-  const trSel = document.getElementById('tr-file');
-  const vwSel = document.getElementById('viewer-select');
-  const trCur = trSel.value;
-  const vwCur = vwSel.value;
-  const opts = S.outputFiles.map(f => `<option value="${esc(f.path)}">${esc(f.name)} (${(f.size/1024).toFixed(1)} KB)</option>`).join('');
-  trSel.innerHTML = opts || '<option value="">(no files in output/ yet)</option>';
-  vwSel.innerHTML = '<option value="">Select a file...</option>' + opts;
-  if (S.outputFiles.some(f => f.path === trCur)) trSel.value = trCur;
-  if (S.outputFiles.some(f => f.path === vwCur)) vwSel.value = vwCur;
-}
-
-async function loadProfile() {
-  const name = document.getElementById('profile-select').value;
-  if (!name) return toast('Pick a profile first.');
-  try {
-    const region = document.getElementById('region').value;
-    const cache_dir = document.getElementById('cache_dir').value;
-    const res = await api(`/api/profile?name=${encodeURIComponent(name)}®ion=${encodeURIComponent(region)}&cache_dir=${encodeURIComponent(cache_dir)}`);
-    const p = res.profile;
-    S.selected = {};
-    (res.resolved_servants || []).forEach(r => S.selected[r.id] = r);
-    renderSelected();
-    document.getElementById('force_ids').value = (p.chara_ids || []).join(' ');
-    document.getElementById('exclude_ids').value = (p.exclude_chara_ids || []).join(' ');
-    document.getElementById('exclude_names').value = (p.exclude_names || []).join(', ');
-    document.getElementById('aliases').value = (p.aliases || []).join(', ');
-    document.getElementById('voice_form').value = p.voice_form || '';
-    if ('voice_myroom' in p || 'voice_battle' in p) {
-      document.getElementById('voice_myroom').checked = !!p.voice_myroom;
-      document.getElementById('voice_battle').checked = !!p.voice_battle;
-    } else {
-      const legacy = p.voice_lines !== undefined ? !!p.voice_lines : true;
-      document.getElementById('voice_myroom').checked = legacy;
-      document.getElementById('voice_battle').checked = legacy;
-    }
-    document.getElementById('include_offscreen').checked = p.include_offscreen !== undefined ? !!p.include_offscreen : true;
-    document.getElementById('include_source').checked = !!p.include_source;
-    document.getElementById('promote').checked = !!p.promote_same_script;
-    document.getElementById('include_jp_catchup').checked = !!p.include_jp_catchup;
-    setStoryMode(p.story_figures || 'auto');
-    const sep = S.outputDir.includes('\\') ? '\\' : '/';
-    document.getElementById('out_file').value = `${S.outputDir}${sep}${name}_${region}.txt`;
-    toast(`Loaded profile '${name}'.`);
-  } catch (err) { toast(err.message); }
-}
-
-function newProfile() {
-  const name = prompt('Enter a name for the new profile (e.g. olga_marie):');
-  if (!name || !name.trim()) return;
-  const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'servant';
-  const region = document.getElementById('region').value;
-  clearSelected();
-  ['force_ids','exclude_ids','exclude_names','aliases','voice_form'].forEach(id => document.getElementById(id).value = '');
-  document.getElementById('voice_myroom').checked = true;
-  document.getElementById('voice_battle').checked = true;
-  document.getElementById('include_offscreen').checked = true;
-  document.getElementById('include_source').checked = false;
-  document.getElementById('promote').checked = false;
-  document.getElementById('include_jp_catchup').checked = false;
-  setStoryMode('auto');
-  const sel = document.getElementById('profile-select');
-  if (![...sel.options].some(o => o.value === slug)) {
-    sel.insertAdjacentHTML('beforeend', `<option value="${esc(slug)}">${esc(slug)}</option>`);
-  }
-  sel.value = slug;
-  const sep = S.outputDir.includes('\\') ? '\\' : '/';
-  document.getElementById('out_file').value = `${S.outputDir}${sep}${slug}_${region}.txt`;
-  toast(`New profile '${slug}' ready.`);
-}
-
-async function saveProfile() {
-  let name = document.getElementById('profile-select').value;
-  if (!name) {
-    name = prompt('Enter profile name to save:');
-    if (!name || !name.trim()) return;
-  }
-  const items = Object.values(S.selected);
-  const data = {
-    label: items.map(r => `${r.name_en || r.name} (${r.className})`).join(' + '),
-    servant_ids: Object.keys(S.selected),
-    chara_ids: document.getElementById('force_ids').value.replace(/,/g, ' ').split(/\s+/).filter(Boolean),
-    exclude_chara_ids: document.getElementById('exclude_ids').value.replace(/,/g, ' ').split(/\s+/).filter(Boolean),
-    exclude_names: document.getElementById('exclude_names').value.split(',').map(s => s.trim()).filter(Boolean),
-    aliases: document.getElementById('aliases').value.split(',').map(s => s.trim()).filter(Boolean),
-    voice_myroom: document.getElementById('voice_myroom').checked,
-    voice_battle: document.getElementById('voice_battle').checked,
-    voice_form: document.getElementById('voice_form').value.trim(),
-    include_offscreen: document.getElementById('include_offscreen').checked,
-    include_source: document.getElementById('include_source').checked,
-    promote_same_script: document.getElementById('promote').checked,
-    include_jp_catchup: document.getElementById('include_jp_catchup').checked,
-    story_figures: getStoryMode() === 'auto' ? '' : getStoryMode(),
-  };
-  try {
-    const res = await api('/api/profile/save', { name, data });
-    fillProfileList(res.profiles, res.name);
-    toast(`Saved profile '${res.name}'.`);
-  } catch (err) { toast(err.message); }
-}
-
-async function deleteProfile() {
-  const name = document.getElementById('profile-select').value;
-  if (!name) return toast('Select a profile to delete.');
-  if (!confirm(`Delete profile '${name}'?`)) return;
-  try {
-    const res = await api('/api/profile/delete', { name });
-    fillProfileList(res.profiles, '');
-    toast(`Deleted profile '${name}'.`);
-  } catch (err) { toast(err.message); }
-}
-
-async function runExtraction() {
-  const trEngine = document.getElementById('tr-engine').value;
-  const trKey = trEngine === 'deepl'
-    ? document.getElementById('tr-deepl-key').value
-    : document.getElementById('tr-llm-key').value;
-  try {
-    const res = await api('/api/run', {
-      region: document.getElementById('region').value,
-      cache_dir: document.getElementById('cache_dir').value,
-      refresh: document.getElementById('refresh').checked,
-      profile_name: document.getElementById('profile-select').value,
-      servant_ids: Object.keys(S.selected),
-      force_ids: document.getElementById('force_ids').value,
-      exclude_ids: document.getElementById('exclude_ids').value,
-      exclude_names: document.getElementById('exclude_names').value,
-      aliases: document.getElementById('aliases').value,
-      story_mode: getStoryMode(),
-      voice_myroom: document.getElementById('voice_myroom').checked,
-      voice_battle: document.getElementById('voice_battle').checked,
-      voice_form: document.getElementById('voice_form').value,
-      include_offscreen: document.getElementById('include_offscreen').checked,
-      promote: document.getElementById('promote').checked,
-      include_jp_catchup: document.getElementById('include_jp_catchup').checked,
-      translate_engine: trEngine,
-      translate_api_key: trKey,
-      translate_llm_url: document.getElementById('tr-llm-url').value,
-      translate_llm_model: document.getElementById('tr-llm-model').value,
-      translate_bilingual: document.getElementById('tr-bilingual').checked,
-      include_source: document.getElementById('include_source').checked,
-      out_file: document.getElementById('out_file').value,
-    });
-    document.getElementById('out_file').value = res.out;
-    toast('Extraction started.');
-  } catch (err) { toast(err.message); }
-}
-
-function onEngineChange() {
-  const eng = document.getElementById('tr-engine').value;
-  localStorage.setItem('fgo_tr_engine', eng);
-  document.getElementById('tr-deepl-box').classList.toggle('hidden', eng !== 'deepl');
-  document.getElementById('tr-llm-box').classList.toggle('hidden', eng !== 'llm');
-}
-
-async function runTranslate() {
-  const input_path = document.getElementById('tr-file').value;
-  if (!input_path) return toast('Pick a file to translate first.');
-  const engine = document.getElementById('tr-engine').value;
-  const api_key = engine === 'deepl'
-    ? document.getElementById('tr-deepl-key').value
-    : document.getElementById('tr-llm-key').value;
-  try {
-    await api('/api/translate', {
-      input_path,
-      engine,
-      target_lang: document.getElementById('tr-lang').value,
-      cache_dir: document.getElementById('cache_dir').value,
-      api_key,
-      llm_url: document.getElementById('tr-llm-url').value,
-      llm_model: document.getElementById('tr-llm-model').value,
-      bilingual: document.getElementById('tr-bilingual').checked,
-      translate_speakers: document.getElementById('tr-speakers').checked,
-    });
-    toast('Translation started.');
-  } catch (err) { toast(err.message); }
-}
-
-async function cancelJob() {
-  try { await api('/api/cancel', {}); } catch (err) { toast(err.message); }
-}
-
-function siblingPath(base, suffix) {
-  if (!base) return '';
-  if (!suffix) return base;
-  return base.replace(/(\.[^.\\/]+)$/, `${suffix}$1`);
-}
-
-function viewSibling(suffix) {
-  const p = siblingPath(document.getElementById('out_file').value.trim(), suffix);
-  if (!p) return toast('Run an extraction first.');
-  switchTab('viewer', document.querySelectorAll('.tab')[2]);
-  loadViewerFile(p);
-}
-
-function openLastTranslated() {
-  if (!S.lastTranslated) return toast('Translate a file first.');
-  switchTab('viewer', document.querySelectorAll('.tab')[2]);
-  loadViewerFile(S.lastTranslated);
-}
-
-async function loadViewerFile(path) {
-  if (!path) return;
-  try {
-    const res = await api(`/api/file?path=${encodeURIComponent(path)}`);
-    S.viewerPath = res.path;
-    S.viewerFullLines = (res.content || '').split('\n');
-    document.getElementById('viewer-meta').textContent = `${res.name} — ${res.line_count} lines (${(res.char_count/1000).toFixed(1)}k chars)`;
-    const sel = document.getElementById('viewer-select');
-    if ([...sel.options].some(o => o.value === res.path)) sel.value = res.path;
-    renderViewer();
-  } catch (err) { toast(err.message); }
-}
-
-function renderViewer() {
-  const q = document.getElementById('viewer-filter').value.trim().toLowerCase();
-  const lines = q ? S.viewerFullLines.filter(l => l.toLowerCase().includes(q)) : S.viewerFullLines;
-  document.getElementById('viewer-box').textContent = lines.join('\n');
-}
-
-function copyViewer() {
-  navigator.clipboard.writeText(document.getElementById('viewer-box').textContent || '');
-  toast('Copied visible text to clipboard.');
-}
-
-async function openPath(kind) {
-  let path = '';
-  if (kind === 'output_dir') path = S.outputDir;
-  else if (kind === 'profiles_dir') path = S.profilesDir;
-  else if (kind === 'viewer') path = S.viewerPath;
-  if (!path) return toast('Nothing selected yet.');
-  try { await api('/api/open', { path }); } catch (err) { toast(err.message); }
-}
-
-async function quitApp() {
-  try { await api('/api/shutdown', {}); } catch (_) {}
-  document.body.innerHTML = '<div style="padding:40px;text-align:center;color:#93a0b8"><h2>FGO Quote Parser stopped.</h2><p>You can close this browser tab.</p></div>';
-}
-
-async function pollStatus() {
-  try {
-    const st = await api(`/api/status?since=${S.logCursor}`);
-    if (st.logs && st.logs.length) {
-      const box = document.getElementById('log-box');
-      box.textContent += (box.textContent ? '\n' : '') + st.logs.join('\n');
-      box.scrollTop = box.scrollHeight;
-      S.logCursor = st.log_total;
-    }
-    const pct = st.progress.total > 0 ? Math.min(100, Math.round((st.progress.current / st.progress.total) * 100)) : (st.running ? 10 : 0);
-    const label = st.progress.total > 0
-      ? `[${st.progress.stage}] ${st.progress.current}/${st.progress.total} (${pct}%)`
-      : st.progress.stage;
-
-    document.getElementById('header-status').textContent = st.running ? label : 'Ready';
-    document.getElementById('btn-run').disabled = st.running;
-    document.getElementById('btn-cancel').disabled = !st.running;
-    document.getElementById('btn-tr-run').disabled = st.running;
-    document.getElementById('btn-tr-cancel').disabled = !st.running;
-
-    if (st.job_type === 'translation' || (!st.running && st.last_translated !== S.lastTranslated)) {
-      document.getElementById('tr-progress-bar').style.width = `${st.running ? pct : 100}%`;
-      document.getElementById('tr-progress-text').textContent = label;
-    } else {
-      document.getElementById('progress-bar').style.width = `${st.running ? pct : (st.progress.stage.startsWith('Finished') ? 100 : 0)}%`;
-      document.getElementById('progress-text').textContent = label;
-    }
-
-    if (st.last_translated) S.lastTranslated = st.last_translated;
-    if (st.output_files && st.output_files.length !== S.outputFiles.length) {
-      fillOutputLists(st.output_files);
-    }
-    if (st.profiles) fillProfileList(st.profiles);
-  } catch (_) {}
-}
-
-async function init() {
-  const data = await api('/api/init');
-  S.outputDir = data.output_dir;
-  S.profilesDir = data.profiles_dir;
-  S.regionLang = data.region_lang || {};
-
-  const regSel = document.getElementById('region');
-  regSel.innerHTML = data.regions.map(r => `<option value="${r}">${r}</option>`).join('');
-  regSel.value = data.settings.region || 'NA';
-  document.getElementById('cache_dir').value = data.settings.cache_dir || '';
-  document.getElementById('out_file').value = data.settings.out_file || '';
-
-  const trLang = document.getElementById('tr-lang');
-  trLang.innerHTML = (data.target_languages || []).map(l => `<option value="${esc(l.code)}">${esc(l.label)}</option>`).join('');
-
-  const savedEng = localStorage.getItem('fgo_tr_engine');
-  if (savedEng) document.getElementById('tr-engine').value = savedEng;
-  document.getElementById('tr-deepl-key').value = localStorage.getItem('fgo_deepl_key') || '';
-  document.getElementById('tr-llm-url').value = localStorage.getItem('fgo_llm_url') || 'http://localhost:11434/v1';
-  document.getElementById('tr-llm-model').value = localStorage.getItem('fgo_llm_model') || 'llama3.1';
-  document.getElementById('tr-llm-key').value = localStorage.getItem('fgo_llm_key') || '';
-  onEngineChange();
-
-  updateCatchupUI();
-  fillProfileList(data.profiles, '');
-  fillOutputLists(data.output_files);
-  renderSelected();
-  setSearchMode('servants');
-  setInterval(pollStatus, 700);
-}
-
-init();
-</script>
-</body>
-</html>
-"""
 
 
 def main():

@@ -384,14 +384,26 @@ def fetch_json_cached(
     timeout: int = 300,
     label: str = "metadata",
     log_fn: LogFn = log,
+    offline: bool = False,
 ):
     path = metadata_path(cache_dir, region, filename)
-    if path.exists() and not refresh:
+    if path.exists() and (offline or not refresh):
         log_fn(f"[{label}] Using cached {path}")
         with path.open("r", encoding="utf-8") as handle:
             return json.load(handle)
+    if offline:
+        raise RuntimeError(
+            f"Offline mode: cached file missing ({path}). Disable Offline mode once to download it."
+        )
     log_fn(f"[{label}] Downloading {url}")
-    data = fetch_json(url, timeout=timeout)
+    try:
+        data = fetch_json(url, timeout=timeout)
+    except Exception as err:  # noqa: BLE001
+        if path.exists():
+            log_fn(f"[warning] Download failed ({err}); falling back to cached {path}")
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        raise
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         json.dump(data, handle, ensure_ascii=False)
@@ -551,7 +563,12 @@ def _load_or_build_figure_index(cache_dir: str, region: str) -> Dict[str, List[L
     return {fid: counts.most_common(12) for fid, counts in id_to_names.items() if counts}
 
 
-def _translate_search_term(query: str, target_google_lang: str, cache_dir: str) -> Optional[str]:
+def _translate_search_term(
+    query: str,
+    target_google_lang: str,
+    cache_dir: str,
+    offline: bool = False,
+) -> Optional[str]:
     cache_path = Path(cache_dir) / "translations" / "query_terms.json"
     cache_key = f"{target_google_lang}::{query.casefold()}"
     try:
@@ -560,6 +577,8 @@ def _translate_search_term(query: str, target_google_lang: str, cache_dir: str) 
         cached = {}
     if cache_key in cached:
         return cached[cache_key]
+    if offline:
+        return None
     try:
         res = _translate_google_free([query], target_lang=target_google_lang)
         translated = unicodedata.normalize("NFKC", res[0]).strip() if res else ""
@@ -573,7 +592,12 @@ def _translate_search_term(query: str, target_google_lang: str, cache_dir: str) 
     return None
 
 
-def search_figure_records(region: str, query: str, cache_dir: str) -> Tuple[List[dict], str]:
+def search_figure_records(
+    region: str,
+    query: str,
+    cache_dir: str,
+    offline: bool = False,
+) -> Tuple[List[dict], str]:
     """Cross-language search for story/NPC figure IDs across all cached regions."""
     raw_q = query.strip()
     q_norm = unicodedata.normalize("NFKC", raw_q).casefold()
@@ -617,7 +641,7 @@ def search_figure_records(region: str, query: str, cache_dir: str) -> Tuple[List
         is_ascii_letters = any(ch.isalpha() for ch in raw_q) and all(ord(ch) < 128 for ch in raw_q)
         has_non_ascii = any(ord(ch) >= 128 for ch in raw_q)
         if (region != "NA" and is_ascii_letters) or (region == "NA" and has_non_ascii):
-            translated = _translate_search_term(raw_q, target_lang, cache_dir)
+            translated = _translate_search_term(raw_q, target_lang, cache_dir, offline=offline)
             if translated:
                 t_norm = translated.casefold()
                 search_terms.add(t_norm)
@@ -791,11 +815,12 @@ def load_basic_servants(
     cache_dir: str,
     refresh: bool = False,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> List[dict]:
     data = fetch_json_cached(
         f"{API_BASE}/export/{region}/basic_servant.json",
         cache_dir, region, "basic_servant.json", refresh,
-        timeout=120, label="find-servant", log_fn=log_fn,
+        timeout=120, label="find-servant", log_fn=log_fn, offline=offline,
     )
     if not isinstance(data, list):
         raise RuntimeError("basic_servant.json was not a JSON list.")
@@ -804,7 +829,7 @@ def load_basic_servants(
             english = fetch_json_cached(
                 f"{API_BASE}/export/{region}/basic_servant_lang_en.json",
                 cache_dir, region, "basic_servant_lang_en.json", refresh,
-                timeout=120, label="find-servant", log_fn=log_fn,
+                timeout=120, label="find-servant", log_fn=log_fn, offline=offline,
             )
             english_names = {i.get("id"): i.get("name", "") for i in english if isinstance(i, dict)}
             for item in data:
@@ -821,12 +846,13 @@ def get_servant_lookup(
     refresh: bool = False,
     cached_only: bool = False,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> Dict[str, dict]:
     """Return {servant_id: {id, collectionNo, className, name, name_en, face, rarity}}."""
-    if cached_only and not metadata_path(cache_dir, region, "basic_servant.json").exists():
+    if (cached_only or offline) and not metadata_path(cache_dir, region, "basic_servant.json").exists():
         return {}
     rows: Dict[str, dict] = {}
-    for record in load_basic_servants(region, cache_dir, refresh, log_fn=log_fn):
+    for record in load_basic_servants(region, cache_dir, refresh, log_fn=log_fn, offline=(offline or cached_only)):
         if not isinstance(record, dict):
             continue
         sid = str(record.get("id", ""))
@@ -849,11 +875,12 @@ def load_nice_servant_export(
     cache_dir: str,
     refresh: bool,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> list:
     data = fetch_json_cached(
         f"{API_BASE}/export/{region}/nice_servant.json",
         cache_dir, region, "nice_servant.json", refresh,
-        timeout=600, label="servant export", log_fn=log_fn,
+        timeout=600, label="servant export", log_fn=log_fn, offline=offline,
     )
     if not isinstance(data, list):
         raise RuntimeError("nice_servant.json was not a JSON list.")
@@ -876,19 +903,25 @@ def build_servant_figure_ownership(nice_servants: list) -> Dict[str, Set[str]]:
     return owners
 
 
-def load_war_export(region: str, cache_dir: str, refresh: bool, log_fn: LogFn = log):
+def load_war_export(
+    region: str,
+    cache_dir: str,
+    refresh: bool,
+    log_fn: LogFn = log,
+    offline: bool = False,
+):
     errors = []
     for filename in ("nice_war.json", "nice_war_lang_en.json"):
         try:
             data = fetch_json_cached(
                 f"{API_BASE}/export/{region}/{filename}",
                 cache_dir, region, filename, refresh,
-                timeout=600, label="war export", log_fn=log_fn,
+                timeout=600, label="war export", log_fn=log_fn, offline=offline,
             )
             return data, filename
         except (requests.RequestException, ValueError, RuntimeError) as error:
             errors.append(f"{filename}: {error}")
-    raise RuntimeError("Could not download the Atlas war export.\n" + "\n".join(errors))
+    raise RuntimeError("Could not load the Atlas war export.\n" + "\n".join(errors))
 
 
 def servant_search_text(value: str) -> str:
@@ -903,6 +936,7 @@ def find_servant_records(
     refresh: bool,
     include_jp: bool = False,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> List[dict]:
     """Structured lookup: [{id, collectionNo, className, name, name_en, face, rarity, jp_only}, ...]."""
     q_clean = servant_search_text(query)
@@ -911,7 +945,7 @@ def find_servant_records(
 
     def collect_for(reg: str, jp_only_flag: bool) -> Dict[str, dict]:
         found: Dict[str, dict] = {}
-        for record in load_basic_servants(reg, cache_dir, refresh, log_fn=log_fn):
+        for record in load_basic_servants(reg, cache_dir, refresh, log_fn=log_fn, offline=offline):
             if not isinstance(record, dict):
                 continue
             servant_id = str(record.get("id", ""))
@@ -984,12 +1018,13 @@ def load_servant_record(
     refresh: bool,
     lore: bool = False,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> dict:
     suffix = "_lore" if lore else ""
     url = f"{API_BASE}/nice/{region}/servant/{servant_id}" + ("?lore=true" if lore else "")
     data = fetch_json_cached(
         url, cache_dir, region, f"servant_{servant_id}{suffix}.json", refresh,
-        timeout=120, label="servant", log_fn=log_fn,
+        timeout=120, label="servant", log_fn=log_fn, offline=offline,
     )
     if not isinstance(data, dict) or "id" not in data:
         raise RuntimeError(f"Unexpected servant response from {url}")
@@ -1050,6 +1085,9 @@ def servant_linked_script_urls(
     record: dict,
     log_fn: LogFn = log,
     cancel_event: Optional[threading.Event] = None,
+    cache_dir: str = ".fgo_cache",
+    refresh: bool = False,
+    offline: bool = False,
 ) -> Dict[str, str]:
     linked: Dict[str, str] = {}
     for url in collect_script_urls(record) | collect_all_txt_urls(record):
@@ -1058,10 +1096,15 @@ def servant_linked_script_urls(
         if cancel_event and cancel_event.is_set():
             raise CancelledError("Extraction cancelled by user.")
         try:
-            quest = fetch_json(f"{API_BASE}/nice/{region}/quest/{quest_id}", timeout=60)
+            quest = fetch_json_cached(
+                f"{API_BASE}/nice/{region}/quest/{quest_id}",
+                cache_dir, region, f"quest_{quest_id}.json",
+                refresh=refresh, timeout=60, label="quest",
+                log_fn=lambda _m: None, offline=offline,
+            )
             for url in collect_script_urls(quest):
                 linked.setdefault(url, f"related quest {quest_id}")
-        except requests.RequestException as error:
+        except (requests.RequestException, RuntimeError, ValueError) as error:
             log_fn(f"[servant] Could not read related quest {quest_id}: {error}")
     return linked
 
@@ -1158,8 +1201,9 @@ def script_urls_for_all_wars(
     cache_dir: str,
     refresh: bool,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> Tuple[Set[str], list]:
-    data, filename = load_war_export(region, cache_dir, refresh, log_fn=log_fn)
+    data, filename = load_war_export(region, cache_dir, refresh, log_fn=log_fn, offline=offline)
     urls = collect_script_urls(data) | collect_all_txt_urls(data)
     log_fn(f"[all-wars] {filename}: {len(urls)} unique script URLs.")
     return urls, data
@@ -1170,9 +1214,10 @@ def script_urls_for_all_scripts(
     cache_dir: str,
     refresh: bool,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> Tuple[Set[str], list, list]:
-    war_urls, war_data = script_urls_for_all_wars(region, cache_dir, refresh, log_fn=log_fn)
-    nice_servants = load_nice_servant_export(region, cache_dir, refresh, log_fn=log_fn)
+    war_urls, war_data = script_urls_for_all_wars(region, cache_dir, refresh, log_fn=log_fn, offline=offline)
+    nice_servants = load_nice_servant_export(region, cache_dir, refresh, log_fn=log_fn, offline=offline)
     servant_urls = collect_all_txt_urls(nice_servants)
     urls = war_urls | servant_urls
     log_fn(f"[all-scripts] war {len(war_urls)} + servant-export {len(servant_urls)} = {len(urls)} scripts.")
@@ -1190,12 +1235,14 @@ def cache_path_for_url(cache_root: Path, url: str) -> Path:
     return cache_root / parsed_path
 
 
-def load_one_script(item: Tuple[str, str]) -> Tuple[str, Optional[str], Optional[str]]:
-    url, cache_directory = item
+def load_one_script(item: Tuple[str, str, bool]) -> Tuple[str, Optional[str], Optional[str]]:
+    url, cache_directory, offline = item
     destination = cache_path_for_url(Path(cache_directory), url)
     try:
         if destination.exists():
             return url, destination.read_text(encoding="utf-8"), None
+        if offline:
+            return url, None, "offline (not cached)"
         response = _get_session().get(url, timeout=60)
         response.raise_for_status()
         response.encoding = "utf-8"
@@ -1217,6 +1264,7 @@ def iter_loaded_scripts(
     log_fn: LogFn = log,
     progress_fn: Optional[ProgressFn] = None,
     cancel_event: Optional[threading.Event] = None,
+    offline: bool = False,
 ):
     ordered = sorted(set(urls))
     total = len(ordered)
@@ -1230,12 +1278,13 @@ def iter_loaded_scripts(
     url_iter = iter(ordered)
     pool = ThreadPoolExecutor(max_workers=max_workers)
     pending = deque()
+    offline_skipped = 0
 
     try:
         for _ in range(min(max_in_flight, total)):
             if cancel_event and cancel_event.is_set():
                 raise CancelledError("Extraction cancelled by user.")
-            pending.append(pool.submit(load_one_script, (next(url_iter), cache_directory)))
+            pending.append(pool.submit(load_one_script, (next(url_iter), cache_directory, offline)))
 
         index = 0
         while pending:
@@ -1251,7 +1300,7 @@ def iter_loaded_scripts(
 
             next_url = next(url_iter, None)
             if next_url is not None and not (cancel_event and cancel_event.is_set()):
-                pending.append(pool.submit(load_one_script, (next_url, cache_directory)))
+                pending.append(pool.submit(load_one_script, (next_url, cache_directory, offline)))
 
             index += 1
             if index == 1 or index % 1000 == 0 or index == total:
@@ -1259,13 +1308,17 @@ def iter_loaded_scripts(
             if progress_fn and (index == 1 or index % 25 == 0 or index == total):
                 progress_fn(index, total, label)
             if error:
-                if not quiet_errors:
+                if error == "offline (not cached)":
+                    offline_skipped += 1
+                elif not quiet_errors:
                     log_fn(f"[skip] {url}: {error}")
                 if failures is not None:
                     failures.append((url, error))
                 continue
             if text is not None:
                 yield url, text
+        if offline_skipped:
+            log_fn(f"[offline] Skipped {offline_skipped} uncached script(s) in {label}.")
     finally:
         if cancel_event and cancel_event.is_set():
             for future in pending:
@@ -1350,8 +1403,11 @@ def voice_lines_for_servant(
     include_myroom: bool = True,
     include_battle: bool = True,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> List[str]:
-    record = load_servant_record(region, servant_id, cache_dir, refresh, lore=True, log_fn=log_fn)
+    record = load_servant_record(
+        region, servant_id, cache_dir, refresh, lore=True, log_fn=log_fn, offline=offline
+    )
     profile = record.get("profile", {}) or {}
     form_info = get_form_names_for_record(record)
     excluded = {n.casefold() for n in (excluded_names or set())}
@@ -1423,6 +1479,7 @@ def voice_lines_for_servant(
 
 _RE_QUOTE_LINE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
 _RE_DEBUG_SUFFIX = re.compile(r"(\s+\[chara_id:[^\]]*\](?:\s+\[[^\]]*\])*)$")
+_RE_VOICE_HEADER = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)\s+-\s+(.+?)(\s+\(Stage\s+\d+(?:-\d+)?\)|\s+\(form\s+\d+\))?$")
 _MASTER_TOKEN = "XMASTERX"
 
 
@@ -1553,6 +1610,14 @@ def _translate_openai_compat(
     )
 
 
+def _is_localhost_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def translate_lines_list(
     raw_lines: List[str],
     engine: str = "google",
@@ -1566,8 +1631,9 @@ def translate_lines_list(
     on_log: LogFn = log,
     on_progress: Optional[ProgressFn] = None,
     cancel_event: Optional[threading.Event] = None,
+    offline: bool = False,
 ) -> Tuple[List[str], int]:
-    """Translate quote/voice lines using the dynamic 3-layer glossary + local cache."""
+    """Translate quote/voice/chapter-header lines using the dynamic 3-layer glossary + local cache."""
     spec = _lang_spec(target_lang)
     glossary_full = get_combined_glossary(cache_dir, target_lang)
     speaker_map = {k: v["target"] for k, v in glossary_full.items()}
@@ -1586,11 +1652,47 @@ def translate_lines_list(
     unique_speakers: List[str] = []
     seen_speakers: Set[str] = set()
 
+    def queue_text(val: str) -> None:
+        if val and val not in seen_unique:
+            seen_unique.add(val)
+            unique_texts.append(val)
+
+    def queue_speaker(spk: str) -> None:
+        spk_norm = unicodedata.normalize("NFKC", spk).strip()
+        if spk and spk not in seen_speakers:
+            if spk_norm not in speaker_map and not is_masked_name(spk_norm) and spk_norm != "{Master}":
+                seen_speakers.add(spk)
+                unique_speakers.append(spk)
+
     for line in raw_lines:
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             parsed_rows.append(("raw", "", line, ""))
             continue
+        if stripped.startswith("## "):
+            header_body = stripped[3:].strip()
+            if not header_body:
+                parsed_rows.append(("raw", "", line, ""))
+                continue
+            vm = _RE_VOICE_HEADER.match(header_body)
+            if vm:
+                vtype, vname, vsuffix = vm.group(1), vm.group(2).strip(), vm.group(3) or ""
+                parsed_rows.append(("voice_header", vtype, vname, vsuffix))
+                queue_speaker(vname)
+            elif " — " in header_body:
+                war_part, quest_part = header_body.split(" — ", 1)
+                war_part, quest_part = war_part.strip(), quest_part.strip()
+                parsed_rows.append(("chapter_split", war_part, quest_part, header_body))
+                queue_text(war_part)
+                queue_text(quest_part)
+            else:
+                parsed_rows.append(("chapter_header", "", header_body, ""))
+                queue_text(header_body)
+            continue
+        if stripped.startswith("#"):
+            parsed_rows.append(("raw", "", line, ""))
+            continue
+
         debug_suffix = ""
         work_line = line
         dm = _RE_DEBUG_SUFFIX.search(work_line)
@@ -1601,20 +1703,14 @@ def translate_lines_list(
         m = _RE_QUOTE_LINE.match(work_line)
         if m:
             spk, body = m.group(1), m.group(2)
-            spk_norm = unicodedata.normalize("NFKC", spk).strip()
             parsed_rows.append(("quote", spk, body, debug_suffix))
-            if translate_speakers and spk not in seen_speakers:
-                if spk_norm not in speaker_map and not is_masked_name(spk_norm) and spk_norm != "{Master}":
-                    seen_speakers.add(spk)
-                    unique_speakers.append(spk)
-            if body and body not in seen_unique:
-                seen_unique.add(body)
-                unique_texts.append(body)
+            if translate_speakers:
+                queue_speaker(spk)
+            if body:
+                queue_text(body)
         else:
             parsed_rows.append(("text", "", work_line, debug_suffix))
-            if stripped not in seen_unique:
-                seen_unique.add(stripped)
-                unique_texts.append(stripped)
+            queue_text(stripped)
 
     to_translate: List[str] = []
     for spk in unique_speakers:
@@ -1629,6 +1725,14 @@ def translate_lines_list(
         f"[translate] {len(raw_lines)} lines ({len(unique_texts)} unique) -> {spec['label']} via {engine}: "
         f"{len(to_translate)} new, {cached_count} cached ({len(speaker_map)} glossary terms active)."
     )
+
+    block_remote = offline and not (engine == "llm" and _is_localhost_url(llm_url))
+    if block_remote and to_translate:
+        on_log(
+            f"[offline] Skipping {len(to_translate)} uncached string(s) for remote engine '{engine}' "
+            f"(using {cached_count} cached translations + glossary)."
+        )
+        to_translate = []
 
     def run_batch(batch_src: List[str]) -> List[str]:
         protected = [_protect_placeholders(t) for t in batch_src]
@@ -1682,38 +1786,54 @@ def translate_lines_list(
     finally:
         cache_file.write_text(json.dumps(trans_cache, ensure_ascii=False), encoding="utf-8")
 
+    def resolve_speaker(spk: str) -> str:
+        spk_norm = unicodedata.normalize("NFKC", spk).strip()
+        if spk_norm in speaker_map:
+            return speaker_map[spk_norm]
+        if is_masked_name(spk_norm):
+            return "???"
+        if spk_norm == "{Master}":
+            return "{Master}"
+        return trans_cache.get(spk, spk)
+
     out_lines: List[str] = []
-    for kind, spk, body, debug_suffix in parsed_rows:
+    for kind, spk, body, extra in parsed_rows:
         if kind == "raw":
             out_lines.append(body)
-        elif kind == "quote":
-            if translate_speakers:
-                spk_norm = unicodedata.normalize("NFKC", spk).strip()
-                if spk_norm in speaker_map:
-                    tr_spk = speaker_map[spk_norm]
-                elif is_masked_name(spk_norm):
-                    tr_spk = "???"
-                elif spk_norm == "{Master}":
-                    tr_spk = "{Master}"
-                else:
-                    tr_spk = trans_cache.get(spk, spk)
+        elif kind == "voice_header":
+            tr_name = resolve_speaker(body)
+            out_lines.append(f"## {spk} - {tr_name}{extra}")
+        elif kind == "chapter_split":
+            tr_war = trans_cache.get(spk, spk)
+            tr_quest = trans_cache.get(body, body)
+            tr_full = f"{tr_war} — {tr_quest}" if tr_quest else tr_war
+            if bilingual and tr_full != extra:
+                out_lines.append(f"## {tr_full} ({extra})")
             else:
-                tr_spk = spk
+                out_lines.append(f"## {tr_full}")
+        elif kind == "chapter_header":
+            tr_hdr = trans_cache.get(body, body)
+            if bilingual and tr_hdr != body:
+                out_lines.append(f"## {tr_hdr} ({body})")
+            else:
+                out_lines.append(f"## {tr_hdr}")
+        elif kind == "quote":
+            tr_spk = resolve_speaker(spk) if translate_speakers else spk
             tr_body = trans_cache.get(body, body) if body else ""
             if bilingual:
-                out_lines.append(f"[{spk}] {body}{debug_suffix}")
+                out_lines.append(f"[{spk}] {body}{extra}")
                 out_lines.append(f"[{tr_spk}] {tr_body}")
                 out_lines.append("")
             else:
-                out_lines.append(f"[{tr_spk}] {tr_body}{debug_suffix}")
+                out_lines.append(f"[{tr_spk}] {tr_body}{extra}")
         else:
             tr_body = trans_cache.get(body.strip(), body)
             if bilingual:
-                out_lines.append(body + debug_suffix)
+                out_lines.append(body + extra)
                 out_lines.append(tr_body)
                 out_lines.append("")
             else:
-                out_lines.append(tr_body + debug_suffix)
+                out_lines.append(tr_body + extra)
 
     return out_lines, done_new
 
@@ -1732,13 +1852,14 @@ def translate_quote_file(
     on_log: LogFn = log,
     on_progress: Optional[ProgressFn] = None,
     cancel_event: Optional[threading.Event] = None,
+    offline: bool = False,
 ) -> dict:
     src_path = Path(input_path)
     if not src_path.exists():
         raise FileNotFoundError(f"File not found: {src_path}")
 
     lang_tag = slugify(_lang_spec(target_lang)["google"])
-    out_path = Path(output_path) if output_path else Path(sibling_file(str(src_path), f"_{lang_tag}"))
+    out_path = Path(output_path) if output_path else Path(sibling_file(str(src_path), f"_{lang_tag}") or f"{src_path}_{lang_tag}.txt")
     raw_lines = src_path.read_text(encoding="utf-8").splitlines()
 
     out_lines, done_new = translate_lines_list(
@@ -1754,6 +1875,7 @@ def translate_quote_file(
         on_log=on_log,
         on_progress=on_progress,
         cancel_event=cancel_event,
+        offline=offline,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1864,6 +1986,7 @@ class ExtractionConfig:
     region: str = "NA"
     cache_dir: str = ".fgo_cache"
     refresh_metadata: bool = False
+    offline: bool = False
     workers: int = 6
 
     profile: Optional[str] = None
@@ -1996,7 +2119,8 @@ def _extract_single_region(
     stage_prefix: str = "",
 ) -> dict:
     cache_dir = config.cache_dir
-    refresh = config.refresh_metadata
+    offline = bool(config.offline)
+    refresh = False if offline else bool(config.refresh_metadata)
     case_sensitive = config.case_sensitive
     excluded_ids: Set[str] = set(config.exclude_chara_ids)
     excluded_names: Set[str] = {normalize_name(n, case_sensitive) for n in config.exclude_names}
@@ -2020,7 +2144,7 @@ def _extract_single_region(
     for servant_id in config.servant_ids:
         _check_cancel(cancel_event)
         try:
-            record = load_servant_record(region, servant_id, cache_dir, refresh, log_fn=on_log)
+            record = load_servant_record(region, servant_id, cache_dir, refresh, log_fn=on_log, offline=offline)
             records.append(record)
             on_log(f"[{region} servant] {servant_label(record)}")
             selected_variant_tags |= _variant_tags(record.get("name", ""))
@@ -2032,7 +2156,10 @@ def _extract_single_region(
                 else:
                     allowed_ids.setdefault(fid, f"{record.get('name')} {origin}")
             on_log(f"[{region} servant] figure IDs from record: {sorted(figures)}")
-            linked = servant_linked_script_urls(region, record, log_fn=on_log, cancel_event=cancel_event)
+            linked = servant_linked_script_urls(
+                region, record, log_fn=on_log, cancel_event=cancel_event,
+                cache_dir=cache_dir, refresh=refresh, offline=offline,
+            )
             linked_scripts.update(linked)
             on_log(f"[{region} servant] linked scripts: {len(linked)}")
             if not config.no_auto_alias:
@@ -2042,7 +2169,7 @@ def _extract_single_region(
                 missing_servants.append(servant_id)
                 on_log(f"[{region} servant] {servant_id} not in {region} yet — queuing for JP catch-up.")
                 try:
-                    jp_rec = load_servant_record("JP", servant_id, cache_dir, refresh, log_fn=on_log)
+                    jp_rec = load_servant_record("JP", servant_id, cache_dir, refresh, log_fn=on_log, offline=offline)
                     selected_variant_tags |= _variant_tags(jp_rec.get("name", ""))
                     selected_variant_tags |= _variant_tags(jp_rec.get("className", ""))
                     for fid, origin in servant_figure_ids(jp_rec).items():
@@ -2071,10 +2198,12 @@ def _extract_single_region(
     nice_servants: list = []
 
     if config.all_scripts or (not explicit_source and not config.linked_only):
-        urls, war_data, nice_servants = script_urls_for_all_scripts(region, cache_dir, refresh, log_fn=on_log)
+        urls, war_data, nice_servants = script_urls_for_all_scripts(
+            region, cache_dir, refresh, log_fn=on_log, offline=offline
+        )
         scanned_all = True
     elif config.all_wars:
-        urls, war_data = script_urls_for_all_wars(region, cache_dir, refresh, log_fn=on_log)
+        urls, war_data = script_urls_for_all_wars(region, cache_dir, refresh, log_fn=on_log, offline=offline)
     elif config.search is not None:
         urls = script_urls_for_search(region, config.search, log_fn=on_log)
     elif config.script is not None:
@@ -2084,13 +2213,19 @@ def _extract_single_region(
     elif config.war is not None:
         urls = script_urls_for_war(region, config.war, log_fn=on_log)
     elif config.servant is not None:
-        rec = load_servant_record(region, config.servant, cache_dir, refresh, log_fn=on_log)
-        urls = set(servant_linked_script_urls(region, rec, log_fn=on_log, cancel_event=cancel_event))
+        rec = load_servant_record(region, config.servant, cache_dir, refresh, log_fn=on_log, offline=offline)
+        urls = set(servant_linked_script_urls(
+            region, rec, log_fn=on_log, cancel_event=cancel_event,
+            cache_dir=cache_dir, refresh=refresh, offline=offline,
+        ))
     elif config.all_wars_plus_servant is not None:
-        urls, war_data = script_urls_for_all_wars(region, cache_dir, refresh, log_fn=on_log)
+        urls, war_data = script_urls_for_all_wars(region, cache_dir, refresh, log_fn=on_log, offline=offline)
         try:
-            rec = load_servant_record(region, config.all_wars_plus_servant, cache_dir, refresh, log_fn=on_log)
-            urls |= set(servant_linked_script_urls(region, rec, log_fn=on_log, cancel_event=cancel_event))
+            rec = load_servant_record(region, config.all_wars_plus_servant, cache_dir, refresh, log_fn=on_log, offline=offline)
+            urls |= set(servant_linked_script_urls(
+                region, rec, log_fn=on_log, cancel_event=cancel_event,
+                cache_dir=cache_dir, refresh=refresh, offline=offline,
+            ))
         except (requests.HTTPError, RuntimeError) as error:
             on_log(f"[warning] Could not load servant {config.all_wars_plus_servant}: {error}")
     else:
@@ -2125,7 +2260,9 @@ def _extract_single_region(
         # Exact servant figure ownership map (solves Artoria / variant bleed!)
         if not nice_servants and metadata_path(cache_dir, region, "nice_servant.json").exists():
             try:
-                nice_servants = load_nice_servant_export(region, cache_dir, False, log_fn=lambda _m: None)
+                nice_servants = load_nice_servant_export(
+                    region, cache_dir, False, log_fn=lambda _m: None, offline=offline
+                )
             except Exception:  # noqa: BLE001
                 nice_servants = []
         figure_owners = build_servant_figure_ownership(nice_servants) if nice_servants else {}
@@ -2153,6 +2290,7 @@ def _extract_single_region(
                 urls_to_scan, cache_dir, config.workers,
                 label=f"{stage_prefix}pass 1/2 index", failures=failures,
                 log_fn=on_log, progress_fn=on_progress, cancel_event=cancel_event,
+                offline=offline,
             ):
                 b_raw, s_raw = scan_script_raw_index(text)
                 disk_index[script_id_from_url(url)] = {"c": b_raw, "s": s_raw}
@@ -2286,6 +2424,7 @@ def _extract_single_region(
         failures=None if figure_mode else failures,
         quiet_errors=figure_mode,
         log_fn=on_log, progress_fn=on_progress, cancel_event=cancel_event,
+        offline=offline,
     ):
         script_bindings = parse_chara_sets(text)
         if not figure_mode:
@@ -2478,6 +2617,7 @@ def _extract_single_region(
                     include_myroom=config.voice_myroom,
                     include_battle=config.voice_battle,
                     log_fn=on_log,
+                    offline=offline,
                 ))
                 voice_rows.append("")
             except Exception as error:
@@ -2517,11 +2657,15 @@ def run_extraction(
         raise ValueError("Select at least one Servant, Force figure ID, or Extra alias.")
 
     if config.list_aliases_for_id or config.list_speakers:
-        urls, _w, _s = script_urls_for_all_scripts(config.region, config.cache_dir, config.refresh_metadata, log_fn=on_log)
+        urls, _w, _s = script_urls_for_all_scripts(
+            config.region, config.cache_dir, False if config.offline else config.refresh_metadata,
+            log_fn=on_log, offline=config.offline,
+        )
         rows: Set[str] = set()
         for _url, text in iter_loaded_scripts(
             urls, config.cache_dir, config.workers,
             log_fn=on_log, progress_fn=on_progress, cancel_event=cancel_event,
+            offline=config.offline,
         ):
             if config.list_aliases_for_id:
                 for b in parse_chara_sets(text):
@@ -2597,6 +2741,7 @@ def run_extraction(
                 on_log=on_log,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
+                offline=config.offline,
             )
             if final_confirmed:
                 final_confirmed.append("")
@@ -2619,12 +2764,13 @@ def run_extraction(
                 _check_cancel(cancel_event)
                 try:
                     jp_voice_extra.extend(voice_lines_for_servant(
-                        "JP", sid, config.cache_dir, config.refresh_metadata,
+                        "JP", sid, config.cache_dir, False if config.offline else config.refresh_metadata,
                         voice_filter=config.voice_form,
                         excluded_names=base["excluded_names"],
                         include_myroom=config.voice_myroom,
                         include_battle=config.voice_battle,
                         log_fn=on_log,
+                        offline=config.offline,
                     ))
                     jp_voice_extra.append("")
                 except Exception as error:
@@ -2643,6 +2789,7 @@ def run_extraction(
                     on_log=on_log,
                     on_progress=on_progress,
                     cancel_event=cancel_event,
+                    offline=config.offline,
                 )
                 final_voices.append(f"# === JP-only servant voice lines (auto-translated to {lang_info['label']}) ===")
                 final_voices.extend(tr_voices)
@@ -2737,6 +2884,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--include-source", action="store_true")
     parser.add_argument("--no-source", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--refresh-metadata", action="store_true")
+    parser.add_argument("--offline", action="store_true", help="Use local cache only (never contact Atlas Academy).")
     parser.add_argument("--cache-dir", default=".fgo_cache")
     parser.add_argument("--workers", type=int, default=6)
     return parser
@@ -2780,7 +2928,8 @@ def main(argv=None):
     config = ExtractionConfig(
         region=args.region,
         cache_dir=args.cache_dir,
-        refresh_metadata=args.refresh_metadata,
+        refresh_metadata=False if args.offline else args.refresh_metadata,
+        offline=args.offline,
         workers=args.workers,
         profile=args.profile,
         save_profile=bool(args.save_profile or (args.profile and not profile_existed)),

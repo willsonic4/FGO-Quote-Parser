@@ -1,0 +1,13 @@
+{
+  "servant_ids": [
+    "503900",
+    "901400"
+  ],
+  "exclude_names": [
+    "Sanson",
+    "Scáthach"
+  ],
+  "include_offscreen": true,
+  "promote_same_script": true,
+  "label": "Scáthach-Skadi (caster) + Scáthach-Skadi (Ruler) (ruler)"
+}

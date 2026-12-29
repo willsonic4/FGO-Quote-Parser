@@ -1,0 +1,17 @@
+{
+  "servant_ids": [
+    "100100",
+    "202600"
+  ],
+  "exclude_names": [
+    "Bedivere",
+    "Twrch Trwyth",
+    "???",
+    "Nameless Brother",
+    "Uesugi Altria",
+    "Children's Voices"
+  ],
+  "include_offscreen": true,
+  "promote_same_script": true,
+  "label": "Altria Pendragon (saber) + Altria Pendragon (Archer) (archer)"
+}
