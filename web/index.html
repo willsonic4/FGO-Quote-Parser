@@ -38,7 +38,7 @@
         <select id="region" onchange="onRegionChange()"></select>
       </label>
       <label class="field">Cache folder
-        <input type="text" id="cache_dir" />
+        <input type="text" id="cache_dir" onchange="saveCacheDirSetting()" />
       </label>
       <label class="check top-check" id="refresh-wrap">
         <input type="checkbox" id="refresh" /> Re-download metadata
@@ -269,6 +269,7 @@
         <span class="hint" id="rich-page-info"></span>
       </div>
       <pre class="viewer hidden" id="viewer-box"></pre>
+      <div class="rich-load-more hidden" id="raw-load-more"></div>
       <div class="rich-viewer" id="rich-viewer"></div>
       <div class="report-viewer hidden" id="report-viewer"></div>
     </div>

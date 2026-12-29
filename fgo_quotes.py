@@ -8,8 +8,10 @@ CLI example: python fgo_quotes.py --region NA --servant-id 302000 --group-chapte
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -39,6 +41,7 @@ except ImportError:
 
 API_BASE = "https://api.atlasacademy.io"
 STATIC_BASE = "https://static.atlasacademy.io"
+ALLOWED_STATIC_HOSTS = {"static.atlasacademy.io"}
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROFILES_DIR = SCRIPT_DIR / "profiles"
 GLOSSARY_FILE = SCRIPT_DIR / "glossary.json"
@@ -98,6 +101,41 @@ class CancelledError(Exception):
 
 def log(message: str) -> None:
     print(message, file=sys.stderr)
+
+
+def _is_allowed_static_url(url: str) -> bool:
+    try:
+        parsed = urlparse((url or "").strip())
+        return (
+            parsed.scheme == "https"
+            and (parsed.hostname or "").lower() in ALLOWED_STATIC_HOSTS
+            and not parsed.username
+            and not parsed.password
+            and not parsed.port
+        )
+    except ValueError:
+        return False
+
+
+def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, data, indent: Optional[int] = None) -> None:
+    _atomic_write_text(Path(path), json.dumps(data, ensure_ascii=False, indent=indent))
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +403,9 @@ def parse_script(text: str) -> List[DialogueLine]:
 # HTTP, metadata cache, & Atlas update check
 # ---------------------------------------------------------------------------
 
-def fetch_json(url: str, params=None, timeout: int = 120):
+def fetch_json(url: str, params=None, timeout: int = 120, offline: bool = False):
+    if offline:
+        raise RuntimeError(f"Offline mode: network request blocked ({url}).")
     response = _get_session().get(url, params=params, timeout=timeout)
     response.raise_for_status()
     return response.json()
@@ -388,25 +428,36 @@ def fetch_json_cached(
 ):
     path = metadata_path(cache_dir, region, filename)
     if path.exists() and (offline or not refresh):
-        log_fn(f"[{label}] Using cached {path}")
-        with path.open("r", encoding="utf-8") as handle:
-            return json.load(handle)
+        try:
+            log_fn(f"[{label}] Using cached {path}")
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError, UnicodeDecodeError) as err:
+            if offline:
+                raise RuntimeError(
+                    f"Offline mode: cached file is unreadable ({path}): {err}"
+                ) from err
+            log_fn(f"[warning] Cached file is corrupt/unreadable ({err}); re-downloading {url}")
     if offline:
         raise RuntimeError(
             f"Offline mode: cached file missing ({path}). Disable Offline mode once to download it."
         )
     log_fn(f"[{label}] Downloading {url}")
     try:
-        data = fetch_json(url, timeout=timeout)
+        data = fetch_json(url, timeout=timeout, offline=False)
     except Exception as err:  # noqa: BLE001
         if path.exists():
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    cached = json.load(handle)
+            except (OSError, ValueError, UnicodeDecodeError) as cache_err:
+                raise RuntimeError(
+                    f"Download failed ({err}); cached file is unreadable ({cache_err})"
+                ) from err
             log_fn(f"[warning] Download failed ({err}); falling back to cached {path}")
-            with path.open("r", encoding="utf-8") as handle:
-                return json.load(handle)
+            return cached
         raise
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(data, handle, ensure_ascii=False)
+    _atomic_write_json(path, data)
     log_fn(f"[{label}] Saved to {path}")
     return data
 
@@ -525,15 +576,13 @@ def load_script_index(cache_dir: str, region: str) -> Dict[str, dict]:
 
 def save_script_index(cache_dir: str, region: str, index: Dict[str, dict]) -> None:
     path = _script_index_path(cache_dir, region)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(path, index)
 
 
 def save_figure_index(cache_dir: str, region: str, id_to_names: Dict[str, Counter]) -> None:
     path = metadata_path(cache_dir, region, "figure_index.json")
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {fid: counts.most_common(12) for fid, counts in id_to_names.items() if counts}
-    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(path, payload)
 
 
 def _load_or_build_figure_index(cache_dir: str, region: str) -> Dict[str, List[List]]:
@@ -584,8 +633,7 @@ def _translate_search_term(
         translated = unicodedata.normalize("NFKC", res[0]).strip() if res else ""
         if translated and translated.casefold() != query.casefold():
             cached[cache_key] = translated
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(cached, ensure_ascii=False, indent=2), encoding="utf-8")
+            _atomic_write_json(cache_path, cached, indent=2)
             return translated
     except Exception:  # noqa: BLE001
         pass
@@ -727,7 +775,7 @@ def load_user_glossary() -> Dict[str, Dict[str, str]]:
 
 
 def save_user_glossary(data: Dict[str, Dict[str, str]]) -> Path:
-    GLOSSARY_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_json(GLOSSARY_FILE, data, indent=2)
     return GLOSSARY_FILE
 
 
@@ -793,8 +841,45 @@ def build_auto_glossary(cache_dir: str, target_lang: str = "en") -> Dict[str, di
     return auto
 
 
+_GLOSSARY_CACHE_LOCK = threading.Lock()
+_GLOSSARY_CACHE: Dict[Tuple[str, str], Tuple[tuple, Dict[str, dict]]] = {}
+
+
+def _file_signature(path: Path) -> Tuple[str, Optional[int], Optional[int]]:
+    try:
+        stat = path.stat()
+        return str(path), stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return str(path), None, None
+
+
+def _glossary_cache_signature(cache_dir: str, target_lang: str) -> tuple:
+    spec = _lang_spec(target_lang)
+    target_reg = LANG_TO_REGION.get(
+        spec["google"].lower(), "NA" if spec["google"].lower().startswith("en") else ""
+    )
+    regions = {"JP"}
+    if target_reg and target_reg != "JP":
+        regions.add(target_reg)
+    paths = [GLOSSARY_FILE]
+    for reg in sorted(regions):
+        paths.extend([
+            metadata_path(cache_dir, reg, "basic_servant.json"),
+            metadata_path(cache_dir, reg, "basic_servant_lang_en.json"),
+            metadata_path(cache_dir, reg, "figure_index.json"),
+        ])
+    return tuple(_file_signature(path) for path in paths)
+
+
 def get_combined_glossary(cache_dir: str, target_lang: str = "en") -> Dict[str, dict]:
     """Return merged {src: {target, source}} with user glossary.json taking highest priority."""
+    cache_key = (str(Path(cache_dir).resolve()), target_lang)
+    signature = _glossary_cache_signature(cache_dir, target_lang)
+    with _GLOSSARY_CACHE_LOCK:
+        cached = _GLOSSARY_CACHE.get(cache_key)
+        if cached and cached[0] == signature:
+            return dict(cached[1])
+
     combined = build_auto_glossary(cache_dir, target_lang)
     spec = _lang_spec(target_lang)
     user_all = load_user_glossary()
@@ -803,6 +888,10 @@ def get_combined_glossary(cache_dir: str, target_lang: str = "en") -> Dict[str, 
         for src, dst in bucket.items():
             if src and dst:
                 combined[unicodedata.normalize("NFKC", src).strip()] = {"target": dst.strip(), "source": "custom"}
+
+    final_signature = _glossary_cache_signature(cache_dir, target_lang)
+    with _GLOSSARY_CACHE_LOCK:
+        _GLOSSARY_CACHE[cache_key] = (final_signature, dict(combined))
     return combined
 
 
@@ -989,8 +1078,11 @@ def find_servants(
     cache_dir: str,
     refresh: bool,
     log_fn: LogFn = log,
+    offline: bool = False,
 ) -> List[str]:
-    rows = find_servant_records(region, query, cache_dir, refresh, log_fn=log_fn)
+    rows = find_servant_records(
+        region, query, cache_dir, refresh, log_fn=log_fn, offline=offline
+    )
     if not rows:
         return [f"No servants matched {query!r} in {region}.",
                 "Try a shorter name, the collection number, or the servant ID."]
@@ -1146,8 +1238,12 @@ def validate_story_figures(
 # Script-source modes
 # ---------------------------------------------------------------------------
 
-def script_urls_for_search(region: str, query: str, log_fn: LogFn = log) -> Set[str]:
-    data = fetch_json(f"{API_BASE}/nice/{region}/script/search", params={"query": query}, timeout=30)
+def script_urls_for_search(
+    region: str, query: str, log_fn: LogFn = log, offline: bool = False
+) -> Set[str]:
+    data = fetch_json(
+        f"{API_BASE}/nice/{region}/script/search", params={"query": query}, timeout=30, offline=offline
+    )
     urls = collect_script_urls(data)
     if isinstance(data, list) and len(data) == 50:
         log_fn("[warning] Atlas returned its 50-record search cap; use --all-scripts for completeness.")
@@ -1155,9 +1251,11 @@ def script_urls_for_search(region: str, query: str, log_fn: LogFn = log) -> Set[
     return urls
 
 
-def script_urls_for_script(region: str, script_id: str) -> Set[str]:
+def script_urls_for_script(region: str, script_id: str, offline: bool = False) -> Set[str]:
     try:
-        data = fetch_json(f"{API_BASE}/nice/{region}/script/{script_id}", timeout=60)
+        data = fetch_json(
+            f"{API_BASE}/nice/{region}/script/{script_id}", timeout=60, offline=offline
+        )
         urls = collect_script_urls(data)
     except requests.RequestException:
         urls = set()
@@ -1166,12 +1264,16 @@ def script_urls_for_script(region: str, script_id: str) -> Set[str]:
     return urls
 
 
-def script_urls_for_quest(region: str, quest_id: str) -> Set[str]:
-    return collect_script_urls(fetch_json(f"{API_BASE}/nice/{region}/quest/{quest_id}"))
+def script_urls_for_quest(region: str, quest_id: str, offline: bool = False) -> Set[str]:
+    return collect_script_urls(
+        fetch_json(f"{API_BASE}/nice/{region}/quest/{quest_id}", offline=offline)
+    )
 
 
-def script_urls_for_war(region: str, war_id: str, log_fn: LogFn = log) -> Set[str]:
-    data = fetch_json(f"{API_BASE}/nice/{region}/war/{war_id}")
+def script_urls_for_war(
+    region: str, war_id: str, log_fn: LogFn = log, offline: bool = False
+) -> Set[str]:
+    data = fetch_json(f"{API_BASE}/nice/{region}/war/{war_id}", offline=offline)
     urls = collect_script_urls(data)
     if urls:
         return urls
@@ -1190,7 +1292,7 @@ def script_urls_for_war(region: str, war_id: str, log_fn: LogFn = log) -> Set[st
     walk(data)
     for quest_id in sorted(quest_ids):
         try:
-            urls.update(script_urls_for_quest(region, quest_id))
+            urls.update(script_urls_for_quest(region, quest_id, offline=offline))
         except requests.RequestException as error:
             log_fn(f"[war] Could not read quest {quest_id}: {error}")
     return urls
@@ -1229,26 +1331,50 @@ def script_urls_for_all_scripts(
 # ---------------------------------------------------------------------------
 
 def cache_path_for_url(cache_root: Path, url: str) -> Path:
+    if not _is_allowed_static_url(url):
+        raise ValueError("Blocked script URL: only https://static.atlasacademy.io scripts are allowed.")
+    root = Path(cache_root).resolve()
     parsed_path = urlparse(url).path.lstrip("/")
     if not parsed_path or parsed_path.endswith("/"):
-        parsed_path = hashlib.sha1(url.encode("utf-8")).hexdigest() + ".txt"
-    return cache_root / parsed_path
+        candidate = root / (hashlib.sha1(url.encode("utf-8")).hexdigest() + ".txt")
+    else:
+        parts = [part for part in parsed_path.split("/") if part]
+        if any(part in (".", "..") or "\\" in part or ":" in part for part in parts):
+            raise ValueError("Unsafe script cache path.")
+        candidate = (root.joinpath(*parts)).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError("Script cache path escapes the cache directory.")
+    return candidate
 
 
 def load_one_script(item: Tuple[str, str, bool]) -> Tuple[str, Optional[str], Optional[str]]:
     url, cache_directory, offline = item
-    destination = cache_path_for_url(Path(cache_directory), url)
+    try:
+        destination = cache_path_for_url(Path(cache_directory), url)
+    except ValueError as error:
+        return url, None, str(error)
     try:
         if destination.exists():
-            return url, destination.read_text(encoding="utf-8"), None
+            try:
+                return url, destination.read_text(encoding="utf-8"), None
+            except (OSError, UnicodeDecodeError) as read_error:
+                if offline:
+                    return url, None, f"offline (cached script unreadable: {read_error})"
+                try:
+                    destination.unlink()
+                except OSError:
+                    pass
         if offline:
             return url, None, "offline (not cached)"
-        response = _get_session().get(url, timeout=60)
+        if not _is_allowed_static_url(url):
+            return url, None, "blocked URL (only https://static.atlasacademy.io scripts are allowed)"
+        response = _get_session().get(url, timeout=60, allow_redirects=False)
+        if response.is_redirect or 300 <= response.status_code < 400:
+            return url, None, "redirect blocked (script host must not redirect)"
         response.raise_for_status()
         response.encoding = "utf-8"
         text = response.text
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(text, encoding="utf-8")
+        _atomic_write_text(destination, text)
         return url, text, None
     except Exception as error:
         return url, None, str(error)
@@ -1340,8 +1466,7 @@ def write_lines(
 ) -> None:
     output = "\n".join(lines) if lines else "(no matching lines found)"
     if filename:
-        Path(filename).parent.mkdir(parents=True, exist_ok=True)
-        Path(filename).write_text(output + "\n", encoding="utf-8")
+        _atomic_write_text(Path(filename), output + "\n")
         log_fn(f"Wrote {len(lines)} {what} to {filename}")
     else:
         print(output)
@@ -1479,7 +1604,13 @@ def voice_lines_for_servant(
 
 _RE_QUOTE_LINE = re.compile(r"^\[([^\]]+)\](?:\s*\[(\d+|offscreen)\])?\s*(.*)$")
 _RE_DEBUG_SUFFIX = re.compile(r"(\s+\[chara_id:[^\]]*\](?:\s+\[[^\]]*\])*)$")
-_RE_VOICE_HEADER = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)\s+-\s+(.+?)(\s+\(Stage\s+\d+(?:-\d+)?\)|\s+\(form\s+\d+\))?$")
+_VOICE_HEADER_TYPES = "|".join(
+    re.escape(t) for t in sorted(BATTLE_VOICE_TYPES | MYROOM_VOICE_TYPES, key=len, reverse=True)
+)
+_RE_VOICE_HEADER = re.compile(
+    rf"^({_VOICE_HEADER_TYPES})\s+-\s+(.+?)(\s+\(Stage\s+\d+(?:-\d+)?\)|\s+\(form\s+\d+\))?$",
+    re.IGNORECASE,
+)
 _MASTER_TOKEN = "XMASTERX"
 
 
@@ -1557,6 +1688,7 @@ def _translate_openai_compat(
     api_key: str = "",
     target_lang: str = "English",
     glossary_hints: Optional[Dict[str, str]] = None,
+    offline: bool = False,
 ) -> List[str]:
     url = base_url.strip().rstrip("/")
     if not url:
@@ -1590,7 +1722,10 @@ def _translate_openai_compat(
             ],
         },
         timeout=180,
+        allow_redirects=not offline,
     )
+    if offline and (resp.is_redirect or 300 <= resp.status_code < 400):
+        raise RuntimeError("Offline mode blocked a redirect from the local LLM endpoint.")
     resp.raise_for_status()
     content = resp.json()["choices"][0]["message"]["content"].strip()
 
@@ -1744,6 +1879,7 @@ def translate_lines_list(
             out = _translate_openai_compat(
                 protected, base_url=llm_url, model=llm_model, api_key=api_key,
                 target_lang=spec["llm"], glossary_hints=custom_terms or None,
+                offline=offline,
             )
         else:
             raise ValueError(f"Unknown translation engine: {engine}")
@@ -1769,22 +1905,29 @@ def translate_lines_list(
     if on_progress:
         on_progress(0, max(total_new, 1), f"translate -> {spec['label']} ({engine})")
 
+    cache_dirty = False
+    last_cache_write = time.monotonic()
     try:
         for batch_idx, batch in enumerate(batches, 1):
             _check_cancel(cancel_event)
             translated = run_batch(batch)
             for src_item, dst_item in zip(batch, translated):
                 trans_cache[src_item] = dst_item
+                cache_dirty = True
             done_new += len(batch)
             if on_progress:
                 on_progress(done_new, total_new, f"translate -> {spec['label']} ({engine})")
             if batch_idx % 5 == 0 or done_new == total_new:
-                cache_file.write_text(json.dumps(trans_cache, ensure_ascii=False), encoding="utf-8")
                 on_log(f"[translate] {done_new}/{total_new} unique strings translated.")
+            if cache_dirty and (time.monotonic() - last_cache_write >= 30.0 or done_new == total_new):
+                _atomic_write_json(cache_file, trans_cache)
+                cache_dirty = False
+                last_cache_write = time.monotonic()
             if engine == "google" and done_new < total_new:
                 time.sleep(0.25)
     finally:
-        cache_file.write_text(json.dumps(trans_cache, ensure_ascii=False), encoding="utf-8")
+        if cache_dirty:
+            _atomic_write_json(cache_file, trans_cache)
 
     def resolve_speaker(spk: str) -> str:
         spk_norm = unicodedata.normalize("NFKC", spk).strip()
@@ -1879,8 +2022,7 @@ def translate_quote_file(
         offline=offline,
     )
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    _atomic_write_text(out_path, "\n".join(out_lines) + "\n")
     on_log(f"[translate] Saved translated file to {out_path}")
     return {"out": str(out_path), "translated_new": done_new, "total_lines": len(raw_lines)}
 
@@ -1938,8 +2080,21 @@ PROFILE_KEYS = (
 )
 
 
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+
+
+def is_valid_profile_name(name: str) -> bool:
+    return bool(_PROFILE_NAME_RE.fullmatch(str(name or "")))
+
+
 def profile_path(name: str) -> Path:
-    return PROFILES_DIR / f"{name}.json"
+    name = str(name or "")
+    if not is_valid_profile_name(name):
+        raise ValueError("Profile names may only contain lowercase letters, digits, and underscores.")
+    path = (PROFILES_DIR / f"{name}.json").resolve()
+    if path.parent != PROFILES_DIR.resolve():
+        raise ValueError("Unsafe profile path.")
+    return path
 
 
 def list_profiles() -> List[str]:
@@ -1966,8 +2121,7 @@ def save_profile(name: str, data: dict, log_fn: LogFn = log) -> Path:
         for k in PROFILE_KEYS
         if k in data and data[k] is not None and data[k] != [] and data[k] != ""
     }
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(clean, handle, ensure_ascii=False, indent=2)
+    _atomic_write_json(path, clean, indent=2)
     log_fn(f"[profile] Saved {path}")
     return path
 
@@ -2210,13 +2364,13 @@ def _extract_single_region(
     elif config.all_wars:
         urls, war_data = script_urls_for_all_wars(region, cache_dir, refresh, log_fn=on_log, offline=offline)
     elif config.search is not None:
-        urls = script_urls_for_search(region, config.search, log_fn=on_log)
+        urls = script_urls_for_search(region, config.search, log_fn=on_log, offline=offline)
     elif config.script is not None:
-        urls = script_urls_for_script(region, config.script)
+        urls = script_urls_for_script(region, config.script, offline=offline)
     elif config.quest is not None:
-        urls = script_urls_for_quest(region, config.quest)
+        urls = script_urls_for_quest(region, config.quest, offline=offline)
     elif config.war is not None:
-        urls = script_urls_for_war(region, config.war, log_fn=on_log)
+        urls = script_urls_for_war(region, config.war, log_fn=on_log, offline=offline)
     elif config.servant is not None:
         rec = load_servant_record(region, config.servant, cache_dir, refresh, log_fn=on_log, offline=offline)
         urls = set(servant_linked_script_urls(
@@ -2238,7 +2392,7 @@ def _extract_single_region(
 
     urls |= set(linked_scripts)
     for extra_id in config.extra_scripts:
-        urls |= script_urls_for_script(region, extra_id)
+        urls |= script_urls_for_script(region, extra_id, offline=offline)
     if config.url_contains:
         urls = {u for u in urls if config.url_contains in u}
     if not urls:
@@ -2925,7 +3079,11 @@ def main(argv=None):
 
     profile_existed = False
     if args.profile:
-        if profile_path(args.profile).exists():
+        try:
+            requested_profile_path = profile_path(args.profile)
+        except ValueError as err:
+            parser.error(str(err))
+        if requested_profile_path.exists():
             apply_profile_to_args(args, load_profile(args.profile))
             profile_existed = True
         elif not (args.servant_id or args.chara_id or args.alias):
@@ -2936,8 +3094,13 @@ def main(argv=None):
             )
 
     if args.find_servant is not None:
-        write_lines(find_servants(args.region, args.find_servant, args.cache_dir, args.refresh_metadata),
-                    args.out, "rows")
+        write_lines(
+            find_servants(
+                args.region, args.find_servant, args.cache_dir, args.refresh_metadata,
+                offline=args.offline,
+            ),
+            args.out, "rows",
+        )
         return
 
     include_myroom = bool(args.voice_myroom or (args.voice_lines and not args.voice_battle))

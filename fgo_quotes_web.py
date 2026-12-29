@@ -36,6 +36,46 @@ STATIC_FILES = {
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
 
+MAX_JSON_BODY = 2 * 1024 * 1024
+_TRANSLATION_COUNT_CACHE: Dict[str, Tuple[int, int, int]] = {}
+
+
+def _resolve_path(value: str) -> Optional[Path]:
+    try:
+        return Path(value).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        p = os.path.normcase(os.path.abspath(str(path)))
+        r = os.path.normcase(os.path.abspath(str(root)))
+        return os.path.commonpath([p, r]) == r
+    except (OSError, ValueError):
+        return False
+
+
+def _path_is_allowed(target: Path) -> bool:
+    if target == fgo_quotes.GLOSSARY_FILE.resolve():
+        return True
+    return any(
+        _is_within(target, root)
+        for root in (OUTPUT_DIR.resolve(), fgo_quotes.PROFILES_DIR.resolve())
+    )
+
+
+def _profile_file(name: str) -> Optional[Path]:
+    if not fgo_quotes.is_valid_profile_name(name):
+        return None
+    try:
+        path = fgo_quotes.profile_path(name)
+    except ValueError:
+        return None
+    if path.parent != fgo_quotes.PROFILES_DIR.resolve():
+        return None
+    return path
+
 
 def open_path(path: str) -> bool:
     if not path or not Path(path).exists():
@@ -87,13 +127,20 @@ def save_settings(
     if offline is not None:
         cur["offline"] = bool(offline)
     try:
-        SETTINGS_FILE.write_text(
-            json.dumps(cur, indent=2),
-            encoding="utf-8",
-        )
+        fgo_quotes._atomic_write_json(SETTINGS_FILE, cur, indent=2)
     except Exception:  # noqa: BLE001
         pass
     return cur
+
+
+def _configured_cache_dir() -> str:
+    raw = str(load_settings().get("cache_dir") or (HERE / ".fgo_cache")).strip()
+    resolved = _resolve_path(raw) if raw else None
+    return str(resolved or (HERE / ".fgo_cache").resolve())
+
+
+def _effective_offline(request_flag: bool = False) -> bool:
+    return bool(load_settings().get("offline", False)) or bool(request_flag)
 
 
 def _parse_bool_qs(qs: Dict[str, List[str]], key: str, default: bool = False) -> bool:
@@ -201,24 +248,39 @@ def _collect_cache_stats(cache_dir: str) -> dict:
     tr_files: List[dict] = []
     tr_total_bytes = 0
     tr_total_entries = 0
+    active_cache_keys = set()
     if tr_dir.exists() and tr_dir.is_dir():
         for p in sorted(tr_dir.glob("*.json")):
             if not p.is_file():
                 continue
             try:
-                sz = p.stat().st_size
+                stat = p.stat()
+                sz = stat.st_size
+                sig = (stat.st_mtime_ns, stat.st_size)
             except OSError:
                 sz = 0
+                sig = None
+            cache_key = str(p.resolve())
+            active_cache_keys.add(cache_key)
             entries = 0
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    entries = len(data)
-            except Exception:  # noqa: BLE001
-                entries = 0
+            if sig is not None:
+                cached = _TRANSLATION_COUNT_CACHE.get(cache_key)
+                if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+                    entries = cached[2]
+                else:
+                    try:
+                        data = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(data, dict):
+                            entries = len(data)
+                    except Exception:  # noqa: BLE001
+                        entries = 0
+                    _TRANSLATION_COUNT_CACHE[cache_key] = (sig[0], sig[1], entries)
             tr_files.append({"name": p.name, "bytes": sz, "entries": entries})
             tr_total_bytes += sz
             tr_total_entries += entries
+    for cache_key in list(_TRANSLATION_COUNT_CACHE):
+        if cache_key not in active_cache_keys:
+            _TRANSLATION_COUNT_CACHE.pop(cache_key, None)
 
     grand_files += len(tr_files)
     grand_bytes += tr_total_bytes
@@ -256,12 +318,24 @@ class JobState:
         self.last_translated = ""
         self.cancel_event = threading.Event()
 
-    def reset_for(self, job_type: str):
+    def try_start(self, job_type: str) -> Optional[threading.Event]:
         with self.lock:
+            if self.running:
+                return None
+            cancel_event = threading.Event()
+            self.cancel_event = cancel_event
             self.running = True
             self.job_type = job_type
             self.progress = {"current": 0, "total": 0, "stage": f"Starting {job_type}..."}
-            self.cancel_event.clear()
+            return cancel_event
+
+    def set_last_out(self, path: str):
+        with self.lock:
+            self.last_out = path
+
+    def set_last_translated(self, path: str):
+        with self.lock:
+            self.last_translated = path
 
     def append_log(self, msg: str):
         with self.lock:
@@ -281,12 +355,16 @@ class JobState:
 
     def snapshot(self, since: int = 0) -> dict:
         with self.lock:
+            since = max(0, int(since or 0))
+            log_reset = since > len(self.logs)
+            logs = [] if log_reset else self.logs[since:]
             return {
                 "running": self.running,
                 "job_type": self.job_type,
                 "progress": dict(self.progress),
-                "logs": self.logs[since:],
+                "logs": logs,
                 "log_total": len(self.logs),
+                "log_reset": log_reset,
                 "last_out": self.last_out,
                 "last_translated": self.last_translated,
             }
@@ -375,12 +453,52 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _validate_local_request(self) -> bool:
+        port = self.server.server_address[1]
+        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in allowed_hosts:
+            self._send_json({"error": "Forbidden: invalid Host header."}, status=403)
+            return False
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/").lower()
+        if origin:
+            allowed_origins = {f"http://{value}" for value in allowed_hosts}
+            if origin not in allowed_origins:
+                self._send_json({"error": "Forbidden: cross-origin request rejected."}, status=403)
+                return False
+        return True
+
     def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError as err:
+            raise ValueError("Invalid Content-Length header.") from err
+        if length < 0 or length > MAX_JSON_BODY:
+            raise ValueError(f"Request body too large (maximum {MAX_JSON_BODY} bytes).")
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object.")
+        return data
+
+    def _try_send_json_error(self, message: str, status: int = 500) -> None:
+        try:
+            self._send_json({"error": message}, status=status)
+        except Exception:  # noqa: BLE001
+            pass
 
     def do_GET(self) -> None:
+        if not self._validate_local_request():
+            return
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as err:  # noqa: BLE001
+            self._try_send_json_error(f"{type(err).__name__}: {err}", status=500)
+
+    def _handle_get(self) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
 
@@ -408,25 +526,24 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/updates":
-            is_offline = _parse_bool_qs(qs, "offline", default=bool(load_settings().get("offline", False)))
+            is_offline = _effective_offline(_parse_bool_qs(qs, "offline", default=False))
             if is_offline:
                 self._send_json({"updates": {}, "offline": True})
                 return
-            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip()
+            cache_dir = _configured_cache_dir()
             updates = fgo_quotes.check_atlas_updates(cache_dir)
             self._send_json({"updates": updates})
             return
 
         if parsed.path == "/api/cache/stats":
-            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip() or str(HERE / ".fgo_cache")
-            self._send_json(_collect_cache_stats(cache_dir))
+            self._send_json(_collect_cache_stats(_configured_cache_dir()))
             return
 
         if parsed.path == "/api/face":
             face_url = (qs.get("url") or [""])[0].strip()
-            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip() or str(HERE / ".fgo_cache")
+            cache_dir = _configured_cache_dir()
             region_hint = (qs.get("region") or [""])[0].strip()
-            is_offline = _parse_bool_qs(qs, "offline", default=bool(load_settings().get("offline", False)))
+            is_offline = _effective_offline(_parse_bool_qs(qs, "offline", default=False))
             dest, err = _resolve_face_target(face_url, cache_dir, region_hint)
             if err or dest is None:
                 self._send_json({"error": err or "Invalid face URL."}, status=400)
@@ -444,12 +561,15 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             if is_offline:
-                self.send_error(HTTPStatus.NOT_FOUND, "Face thumbnail not cached (offline mode)")
+                self._send_json({"error": "Face thumbnail not cached (offline mode)."}, status=404)
                 return
             try:
-                resp = fgo_quotes._get_session().get(face_url, timeout=15)
+                resp = fgo_quotes._get_session().get(face_url, timeout=15, allow_redirects=False)
+                if resp.is_redirect or 300 <= resp.status_code < 400:
+                    self._send_json({"error": "Face thumbnail redirect blocked."}, status=404)
+                    return
                 if resp.status_code != 200 or not resp.content:
-                    self.send_error(HTTPStatus.NOT_FOUND, "Face thumbnail unavailable")
+                    self._send_json({"error": "Face thumbnail unavailable."}, status=404)
                     return
                 img_bytes = resp.content
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -466,17 +586,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(img_bytes)
             except Exception:  # noqa: BLE001
-                self.send_error(HTTPStatus.NOT_FOUND, "Could not fetch face thumbnail")
+                self._send_json({"error": "Could not fetch face thumbnail."}, status=404)
             return
 
         if parsed.path == "/api/glossary":
             target_lang = (qs.get("target_lang") or ["en"])[0].strip() or "en"
-            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip()
+            cache_dir = _configured_cache_dir()
             self._send_json(_build_glossary_payload(cache_dir, target_lang))
             return
 
         if parsed.path == "/api/status":
-            since = int((qs.get("since") or ["0"])[0])
+            try:
+                since = int((qs.get("since") or ["0"])[0])
+            except (TypeError, ValueError):
+                since = 0
             snap = STATE.snapshot(since)
             snap["profiles"] = fgo_quotes.list_profiles()
             snap["output_files"] = list_output_files()
@@ -486,8 +609,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/profile":
             name = (qs.get("name") or [""])[0].strip()
             region = (qs.get("region") or ["NA"])[0].strip()
-            cache_dir = (qs.get("cache_dir") or [str(HERE / ".fgo_cache")])[0].strip()
-            if not name or not fgo_quotes.profile_path(name).exists():
+            cache_dir = _configured_cache_dir()
+            path = _profile_file(name)
+            if not path or not path.exists():
                 self._send_json({"error": f"Profile '{name}' not found."}, status=404)
                 return
             data = fgo_quotes.load_profile(name, log_fn=STATE.append_log)
@@ -516,7 +640,13 @@ class Handler(BaseHTTPRequestHandler):
             if not path_str:
                 self._send_json({"error": "No file path provided."}, status=400)
                 return
-            target = Path(path_str).resolve()
+            target = _resolve_path(path_str)
+            if target is None:
+                self._send_json({"error": "Invalid file path."}, status=400)
+                return
+            if not _path_is_allowed(target):
+                self._send_json({"error": "File path is outside the allowed folders."}, status=403)
+                return
             if not target.exists() or not target.is_file():
                 self._send_json({"error": f"File does not exist yet: {path_str}"}, status=404)
                 return
@@ -535,9 +665,22 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
-        self.send_error(HTTPStatus.NOT_FOUND)
+        if parsed.path.startswith("/api/"):
+            self._send_json({"error": "Not found."}, status=404)
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self):
+        if not self._validate_local_request():
+            return
+        try:
+            self._handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as err:  # noqa: BLE001
+            self._try_send_json_error(f"{type(err).__name__}: {err}", status=500)
+
+    def _handle_post(self):
         parsed = urlparse(self.path)
         try:
             body = self._read_json()
@@ -556,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/cache/clear-translations":
-            cache_dir = (body.get("cache_dir") or str(HERE / ".fgo_cache")).strip() or str(HERE / ".fgo_cache")
+            cache_dir = _configured_cache_dir()
             tr_dir = (Path(cache_dir).resolve() / "translations").resolve()
             removed_files = 0
             removed_bytes = 0
@@ -584,8 +727,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/search/servants":
             q = (body.get("query") or "").strip()
             region = body.get("region") or "NA"
-            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
-            offline = bool(body.get("offline", False))
+            cache_dir = _configured_cache_dir()
+            offline = _effective_offline(bool(body.get("offline", False)))
             refresh = False if offline else bool(body.get("refresh", False))
             include_jp = bool(body.get("include_jp", False))
             if not q:
@@ -607,8 +750,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/search/figures":
             q = (body.get("query") or "").strip()
             region = body.get("region") or "NA"
-            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
-            offline = bool(body.get("offline", False))
+            cache_dir = _configured_cache_dir()
+            offline = _effective_offline(bool(body.get("offline", False)))
             rows, msg = fgo_quotes.search_figure_records(region, q, cache_dir, offline=offline)
             self._send_json({"rows": rows, "message": msg})
             return
@@ -625,7 +768,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/profile/delete":
             name = (body.get("name") or "").strip()
-            path = fgo_quotes.profile_path(name)
+            path = _profile_file(name)
+            if not path:
+                self._send_json({"error": "Invalid profile name."}, status=400)
+                return
             if path.exists():
                 path.unlink(missing_ok=True)
                 STATE.append_log(f"[profile] Deleted '{name}'.")
@@ -633,11 +779,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/run":
-            if STATE.running:
-                self._send_json({"error": "A job is already running."}, status=409)
-                return
             region = body.get("region") or "NA"
-            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
+            cache_dir = _configured_cache_dir()
             servant_ids = [str(x) for x in (body.get("servant_ids") or [])]
             chara_ids = _split_list(body.get("force_ids") or "")
             aliases = _split_names(body.get("aliases") or "")
@@ -651,8 +794,13 @@ class Handler(BaseHTTPRequestHandler):
             if not out:
                 base = prof_slug or (servant_ids[0] if servant_ids else "quotes")
                 out = str(OUTPUT_DIR / f"{base}_{region}.txt")
+            out_path = _resolve_path(out)
+            if out_path is None or not _path_is_allowed(out_path):
+                self._send_json({"error": "Output path is outside the allowed folders."}, status=400)
+                return
+            out = str(out_path)
 
-            offline = bool(body.get("offline", False))
+            offline = _effective_offline(bool(body.get("offline", False)))
             config = fgo_quotes.ExtractionConfig(
                 region=region,
                 cache_dir=cache_dir,
@@ -684,9 +832,12 @@ class Handler(BaseHTTPRequestHandler):
                 include_chara_id=bool(body.get("include_chara_id", False)),
             )
 
+            cancel_event = STATE.try_start("extraction")
+            if cancel_event is None:
+                self._send_json({"error": "A job is already running."}, status=409)
+                return
             save_settings(region, cache_dir, out, offline)
-            STATE.reset_for("extraction")
-            STATE.last_out = out
+            STATE.set_last_out(out)
             catchup_txt = " + JP catch-up" if (config.include_jp_catchup and region != "JP") else ""
             off_txt = " [offline]" if offline else ""
             STATE.append_log(f"[app] Starting {region}{catchup_txt}{off_txt} extraction -> {out}")
@@ -697,7 +848,7 @@ class Handler(BaseHTTPRequestHandler):
                         config,
                         on_log=STATE.append_log,
                         on_progress=STATE.set_progress,
-                        cancel_event=STATE.cancel_event,
+                        cancel_event=cancel_event,
                     )
                     STATE.finish("Finished extraction.")
                 except fgo_quotes.CancelledError:
@@ -712,17 +863,17 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/batch":
-            if STATE.running:
-                self._send_json({"error": "A job is already running."}, status=409)
-                return
             raw_profiles = [str(p).strip() for p in (body.get("profiles") or []) if str(p).strip()]
-            valid_profiles = [p for p in raw_profiles if fgo_quotes.profile_path(p).exists()]
+            valid_profiles = [
+                p for p in raw_profiles
+                if (profile_path := _profile_file(p)) is not None and profile_path.exists()
+            ]
             if not valid_profiles:
                 self._send_json({"error": "Select at least one saved profile for Batch Run."}, status=400)
                 return
             region = body.get("region") or "NA"
-            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
-            offline = bool(body.get("offline", False))
+            cache_dir = _configured_cache_dir()
+            offline = _effective_offline(bool(body.get("offline", False)))
             refresh = False if offline else bool(body.get("refresh", False))
             tr_engine = body.get("translate_engine") or "google"
             tr_api_key = body.get("translate_api_key") or ""
@@ -730,8 +881,11 @@ class Handler(BaseHTTPRequestHandler):
             tr_llm_model = body.get("translate_llm_model") or "llama3.1"
             tr_bilingual = bool(body.get("translate_bilingual", False))
 
+            cancel_event = STATE.try_start("batch")
+            if cancel_event is None:
+                self._send_json({"error": "A job is already running."}, status=409)
+                return
             save_settings(region=region, cache_dir=cache_dir, offline=offline)
-            STATE.reset_for("batch")
             off_txt = " [offline]" if offline else ""
             STATE.append_log(f"[batch] Starting {len(valid_profiles)} profile(s) in {region}{off_txt}: {', '.join(valid_profiles)}")
 
@@ -740,7 +894,7 @@ class Handler(BaseHTTPRequestHandler):
                 total_p = len(valid_profiles)
                 try:
                     for idx, prof_name in enumerate(valid_profiles, 1):
-                        if STATE.cancel_event.is_set():
+                        if cancel_event.is_set():
                             raise fgo_quotes.CancelledError("Batch cancelled by user.")
                         prof = fgo_quotes.load_profile(prof_name, log_fn=STATE.append_log)
                         if "voice_myroom" in prof or "voice_battle" in prof:
@@ -787,9 +941,9 @@ class Handler(BaseHTTPRequestHandler):
                                 cfg,
                                 on_log=STATE.append_log,
                                 on_progress=lambda c, t, st, p=prof_name, i=idx: STATE.set_progress(c, t, f"Batch {i}/{total_p} ({p}) {st}"),
-                                cancel_event=STATE.cancel_event,
+                                cancel_event=cancel_event,
                             )
-                            STATE.last_out = out_p
+                            STATE.set_last_out(out_p)
                             ok_count += 1
                         except fgo_quotes.CancelledError:
                             raise
@@ -808,30 +962,40 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/translate":
-            if STATE.running:
-                self._send_json({"error": "A job is already running."}, status=409)
-                return
             input_path = (body.get("input_path") or "").strip()
-            if not input_path or not Path(input_path).exists():
+            input_resolved = _resolve_path(input_path) if input_path else None
+            if input_resolved is None or not _path_is_allowed(input_resolved):
+                self._send_json({"error": "Input file is outside the allowed folders."}, status=403)
+                return
+            if not input_resolved.exists() or not input_resolved.is_file():
                 self._send_json({"error": f"Input file not found: {input_path}"}, status=400)
                 return
+            input_path = str(input_resolved)
             engine = body.get("engine") or "google"
-            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
+            cache_dir = _configured_cache_dir()
             target_lang = (body.get("target_lang") or "en").strip()
             api_key = body.get("api_key") or ""
             llm_url = body.get("llm_url") or "http://localhost:11434/v1"
             llm_model = body.get("llm_model") or "llama3.1"
             bilingual = bool(body.get("bilingual", False))
             translate_speakers = bool(body.get("translate_speakers", True))
-            offline = bool(body.get("offline", False))
+            offline = _effective_offline(bool(body.get("offline", False)))
             lang_tag = fgo_quotes.slugify(target_lang)
             out_path: str = (
                 (body.get("output_path") or "").strip()
                 or fgo_quotes.sibling_file(input_path, f"_{lang_tag}")
                 or f"{input_path}_{lang_tag}.txt"
             )
+            out_resolved = _resolve_path(out_path)
+            if out_resolved is None or not _path_is_allowed(out_resolved):
+                self._send_json({"error": "Output path is outside the allowed folders."}, status=403)
+                return
+            out_path = str(out_resolved)
 
-            STATE.reset_for("translation")
+            cancel_event = STATE.try_start("translation")
+            if cancel_event is None:
+                self._send_json({"error": "A job is already running."}, status=409)
+                return
             off_txt = " [offline]" if offline else ""
             STATE.append_log(f"[translate] Starting {engine} translation ({target_lang}){off_txt} of {Path(input_path).name} -> {Path(out_path).name}")
 
@@ -850,10 +1014,10 @@ class Handler(BaseHTTPRequestHandler):
                         translate_speakers=translate_speakers,
                         on_log=STATE.append_log,
                         on_progress=STATE.set_progress,
-                        cancel_event=STATE.cancel_event,
+                        cancel_event=cancel_event,
                         offline=offline,
                     )
-                    STATE.last_translated = res["out"]
+                    STATE.set_last_translated(res["out"])
                     STATE.finish("Finished translation.")
                 except fgo_quotes.CancelledError:
                     STATE.append_log("[translate] Translation cancelled (progress saved to cache).")
@@ -871,7 +1035,7 @@ class Handler(BaseHTTPRequestHandler):
             dst = str(body.get("target") or "").strip()
             target_lang = (body.get("target_lang") or "en").strip() or "en"
             scope = (body.get("scope") or "lang").strip()
-            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
+            cache_dir = _configured_cache_dir()
             if not src or not dst:
                 self._send_json({"error": "Enter both a source term and a preferred translation."}, status=400)
                 return
@@ -889,7 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
             raw_key = str(body.get("raw_key") or src).strip()
             scope = str(body.get("scope") or "").strip()
             target_lang = (body.get("target_lang") or "en").strip() or "en"
-            cache_dir = body.get("cache_dir") or str(HERE / ".fgo_cache")
+            cache_dir = _configured_cache_dir()
             lang_key = fgo_quotes._lang_spec(target_lang)["google"]
             user_all = fgo_quotes.load_user_glossary()
             buckets = [scope] if scope else [lang_key, "*"]
@@ -918,19 +1082,27 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/open":
             path = (body.get("path") or "").strip()
-            if path:
+            if not path:
+                self._send_json({"error": "No path provided."}, status=400)
+                return
+            resolved = _resolve_path(path)
+            if resolved is None:
+                self._send_json({"error": "Invalid path."}, status=400)
+                return
+            if not _path_is_allowed(resolved):
+                self._send_json({"error": "Path is outside the allowed folders."}, status=403)
+                return
+            if resolved == fgo_quotes.GLOSSARY_FILE.resolve() and not resolved.exists():
                 try:
-                    resolved = Path(path).resolve()
-                    if resolved == fgo_quotes.GLOSSARY_FILE.resolve() and not resolved.exists():
-                        resolved.write_text("{}\n", encoding="utf-8")
-                        STATE.append_log(f"[glossary] Created empty glossary file: {resolved}")
+                    fgo_quotes._atomic_write_text(resolved, "{}\n")
+                    STATE.append_log(f"[glossary] Created empty glossary file: {resolved}")
                 except OSError:
                     pass
-            ok = open_path(path)
+            ok = open_path(str(resolved))
             if not ok:
-                self._send_json({"error": f"Path does not exist yet: {path}"}, status=404)
+                self._send_json({"error": f"Path does not exist yet: {resolved}"}, status=404)
             else:
-                self._send_json({"opened": path})
+                self._send_json({"opened": str(resolved)})
             return
 
         if parsed.path == "/api/shutdown":
@@ -941,7 +1113,10 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=srv.shutdown, daemon=True).start()
             return
 
-        self.send_error(HTTPStatus.NOT_FOUND)
+        if parsed.path.startswith("/api/"):
+            self._send_json({"error": "Not found."}, status=404)
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND)
 
 
 def main():

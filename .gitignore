@@ -2,6 +2,11 @@
 output/
 __pycache__/
 gui_settings.json
+glossary.json
+.env
+*.log
+.vscode/
 *.pyc
 *.pdf
+profiles/
 

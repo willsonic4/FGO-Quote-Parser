@@ -1,18 +1,43 @@
 @echo off
+setlocal
 cd /d "%~dp0"
 
+set "PY="
 where py >nul 2>nul
-if %errorlevel%==0 (
-    set "PY=py -3"
-) else (
-    set "PY=python"
+if not errorlevel 1 (
+    py -3 --version >nul 2>nul
+    if not errorlevel 1 set "PY=py -3"
+)
+if not defined PY (
+    where python >nul 2>nul
+    if not errorlevel 1 (
+        python --version >nul 2>nul
+        if not errorlevel 1 set "PY=python"
+    )
+)
+if not defined PY (
+    echo Python 3.9+ was not found on PATH.
+    echo Install Python from https://www.python.org/downloads/ and enable "Add Python to PATH".
+    pause
+    exit /b 1
 )
 
 %PY% -c "import requests" >nul 2>nul
-if %errorlevel% neq 0 (
+if errorlevel 1 (
     echo Installing required package: requests...
     %PY% -m pip install requests
+    if errorlevel 1 (
+        echo Failed to install requests. Check your internet connection and pip permissions.
+        pause
+        exit /b 1
+    )
+    %PY% -c "import requests" >nul 2>nul
+    if errorlevel 1 (
+        echo requests installed but still cannot be imported.
+        pause
+        exit /b 1
+    )
 )
 
 %PY% fgo_quotes_web.py
-if %errorlevel% neq 0 pause
+if errorlevel 1 pause
