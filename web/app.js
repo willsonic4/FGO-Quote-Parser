@@ -30,6 +30,8 @@ const CLASS_DISPLAY_MAP = {
 };
 
 const S = {
+  activeTab: 'extract',
+  lastFocusedBeforeModal: null,
   searchMode: 'servants',
   searchRows: [],
   searchState: {
@@ -164,6 +166,7 @@ function faceImg(url, cls) {
 }
 
 function switchTab(name, btn) {
+  S.activeTab = name;
   ['extract', 'translate', 'viewer', 'glossary'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
   });
@@ -187,6 +190,12 @@ function updateHeaderPill() {
   }
 }
 
+function updateWorkspaceBadge() {
+  const refresh = document.getElementById('refresh');
+  const badge = document.getElementById('workspace-refresh-badge');
+  if (badge) badge.classList.toggle('hidden', !(refresh && refresh.checked));
+}
+
 function applyOfflineUI() {
   const off = isOffline();
   const refEl = document.getElementById('refresh');
@@ -202,6 +211,7 @@ function applyOfflineUI() {
   if (off) {
     document.getElementById('update-banner')?.classList.add('hidden');
   }
+  updateWorkspaceBadge();
   updateHeaderPill();
 }
 
@@ -362,8 +372,13 @@ async function doSearch() {
 function renderSearchTable() {
   const head = document.getElementById('search-head');
   const body = document.getElementById('search-body');
+  const st = S.searchState[S.searchMode] || { message: '' };
   if (S.searchMode === 'servants') {
     head.innerHTML = '<tr><th>ID</th><th>No.</th><th>Class</th><th>Servant</th><th></th></tr>';
+    if (!S.searchRows.length) {
+      body.innerHTML = `<tr><td colspan="5" class="empty-cell">${esc(st.message || 'Search for a Servant by name, class, collection number, or ID.')}</td></tr>`;
+      return;
+    }
     body.innerHTML = S.searchRows.map((r, i) => {
       const isAdded = !!S.selected[r.id];
       const btnCls = isAdded ? 'small success' : 'small';
@@ -372,12 +387,12 @@ function renderSearchTable() {
       <tr ondblclick="addServant(${i})">
         <td><code>${esc(r.id)}</code></td>
         <td>${esc(r.collectionNo)}</td>
-        <td>${esc(formatClassName(r.className))}</td>
+        <td><span class="badge-origin origin-servant">${esc(formatClassName(r.className))}</span></td>
         <td>
           <div class="servant-cell">
             ${faceImg(r.face, 'face-thumb')}
             <div>
-              <span>${esc(r.name)}${r.name_en ? ` <span class="hint">(${esc(r.name_en)})</span>` : ''}</span>
+              <span class="servant-name">${esc(r.name)}</span>${r.name_en ? ` <span class="hint">(${esc(r.name_en)})</span>` : ''}
               ${rarityBadge(r.rarity)}
               ${r.jp_only ? '<span class="badge-jp">JP only</span>' : ''}
             </div>
@@ -390,6 +405,10 @@ function renderSearchTable() {
     const forceSet = getForceIdSet();
     const excludeSet = getExcludeIdSet();
     head.innerHTML = '<tr><th>Figure ID</th><th>Uses</th><th>Bound Names (Active + Cross-Region)</th><th></th></tr>';
+    if (!S.searchRows.length) {
+      body.innerHTML = `<tr><td colspan="4" class="empty-cell">${esc(st.message || 'Search for an NPC or story figure ID across cached regions.')}</td></tr>`;
+      return;
+    }
     body.innerHTML = S.searchRows.map(r => {
       const fid = String(r.id);
       const isForced = forceSet.has(fid);
@@ -410,6 +429,21 @@ function renderSearchTable() {
   }
 }
 
+function updateAdvancedBadge() {
+  let active = 0;
+  ['force_ids', 'exclude_ids', 'exclude_names', 'aliases', 'voice_form'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.value.trim()) active += 1;
+  });
+  ['promote', 'include_chara_id', 'include_source'].forEach(id => {
+    if (document.getElementById(id)?.checked) active += 1;
+  });
+  const badge = document.getElementById('advanced-badge');
+  if (!badge) return;
+  badge.textContent = `${active} active`;
+  badge.classList.toggle('hidden', active === 0);
+}
+
 function syncIdDependentViews() {
   if (S.searchMode === 'figures' && S.searchRows.length) {
     renderSearchTable();
@@ -417,6 +451,7 @@ function syncIdDependentViews() {
   if (S.viewerName.toLowerCase().endsWith('_report.txt')) {
     renderViewer();
   }
+  updateAdvancedBadge();
   updateUnsavedIndicator();
 }
 
@@ -490,15 +525,17 @@ function clearSelected() {
 
 function renderSelected() {
   const box = document.getElementById('selected-chips');
+  const count = document.getElementById('selected-count');
   const items = Object.values(S.selected);
+  if (count) count.textContent = String(items.length);
   if (!items.length) {
-    box.innerHTML = '<span class="hint">No servants selected.</span>';
+    box.innerHTML = '<span class="hint">No servants selected — search on the left to build a run.</span>';
     return;
   }
   box.innerHTML = items.map(r => `
     <span class="chip">
       ${faceImg(r.face, 'chip-face')}
-      <span>${esc(r.id)} — ${esc(r.name_en || r.name)} [${esc(formatClassName(r.className))}]</span>
+      <span>${esc(r.name_en || r.name)} <span class="hint">#${esc(r.id)} · ${esc(formatClassName(r.className))}</span></span>
       ${rarityBadge(r.rarity)}
       ${r.jp_only ? '<span class="badge-jp">JP</span>' : ''}
       <button onclick="removeServant('${esc(r.id)}')" title="Remove">×</button>
@@ -564,6 +601,7 @@ function fillOutputLists(files) {
   const opts = S.outputFiles.map(f => `<option value="${esc(f.path)}">${esc(f.name)} (${(f.size / 1024).toFixed(1)} KB)</option>`).join('');
   trSel.innerHTML = opts || '<option value="">(no files in output/ yet)</option>';
   vwSel.innerHTML = '<option value="">Select a file...</option>' + opts;
+  document.getElementById('translate-empty')?.classList.toggle('hidden', S.outputFiles.length > 0);
   if (S.outputFiles.some(f => f.path === trCur)) trSel.value = trCur;
   if (S.outputFiles.some(f => f.path === vwCur)) vwSel.value = vwCur;
 }
@@ -641,6 +679,7 @@ async function loadProfile() {
     renderSearchTable();
     if (S.viewerName.toLowerCase().endsWith('_report.txt')) renderViewer();
     markProfileClean();
+    updateAdvancedBadge();
     toast(`Loaded profile '${name}'.`);
   } catch (err) { toast(err.message); }
 }
@@ -673,6 +712,7 @@ function newProfile() {
   renderSearchTable();
   S.savedProfileSig = '';
   updateUnsavedIndicator();
+  updateAdvancedBadge();
   toast(`New profile '${slug}' ready.`);
 }
 
@@ -1049,6 +1089,10 @@ function loadMoreViewerControls(shownCount, totalCount) {
     </div>`;
 }
 
+function closeExportMenu() {
+  document.getElementById('export-menu')?.removeAttribute('open');
+}
+
 function renderViewer() {
   const q = document.getElementById('viewer-filter').value.trim().toLowerCase();
   const isReport = S.viewerName.toLowerCase().endsWith('_report.txt');
@@ -1059,6 +1103,20 @@ function renderViewer() {
   const modeToggle = document.getElementById('viewer-mode-toggle');
   const repBox = document.getElementById('report-viewer');
   const repBar = document.getElementById('report-bar');
+  const viewerEmpty = document.getElementById('viewer-empty');
+
+  if (viewerEmpty) viewerEmpty.classList.toggle('hidden', !!S.viewerName);
+  if (!S.viewerName) {
+    preBox.classList.add('hidden');
+    rawLoadMore.classList.add('hidden');
+    rawLoadMore.innerHTML = '';
+    richBox.classList.add('hidden');
+    richHint.classList.add('hidden');
+    modeToggle.classList.add('hidden');
+    repBar.classList.add('hidden');
+    repBox.classList.add('hidden');
+    return;
+  }
 
   if (isReport) {
     updateChapterDropdown([], true);
@@ -1158,6 +1216,7 @@ function renderViewer() {
 }
 
 function exportViewer(fmt) {
+  closeExportMenu();
   if (!S.viewerPath || !S.viewerFilteredLines.length) {
     return toast('Load a file first before exporting.');
   }
@@ -1257,8 +1316,14 @@ function applyGlossaryPayload(res) {
   S.glossaryLoaded = true;
   if (res.glossary_file) S.glossaryFile = res.glossary_file;
   const c = res.counts || { custom: 0, servant: 0, figure: 0 };
-  document.getElementById('glossary-stats').textContent =
-    `${res.total || 0} terms (${c.custom || 0} custom, ${c.servant || 0} servant, ${c.figure || 0} figure)`;
+  const statsEl = document.getElementById('glossary-stats');
+  if (statsEl) {
+    statsEl.innerHTML = `
+      <span class="stat-chip"><b>${Number(res.total) || 0}</b> terms</span>
+      <span class="stat-chip custom"><b>${Number(c.custom) || 0}</b> custom</span>
+      <span class="stat-chip servant"><b>${Number(c.servant) || 0}</b> servants</span>
+      <span class="stat-chip figure"><b>${Number(c.figure) || 0}</b> figures</span>`;
+  }
   renderGlossaryTable();
 }
 
@@ -1293,7 +1358,7 @@ function renderGlossaryTable() {
   const slice = filtered.slice(0, limit);
   const body = document.getElementById('gl-body');
   if (!slice.length) {
-    body.innerHTML = '<tr><td colspan="4" class="hint">No matching glossary entries found.</td></tr>';
+    body.innerHTML = `<tr><td colspan="4" class="empty-cell">No matching glossary entries. <button class="xs ghost" onclick="clearGlossaryFilters()">Clear filters</button></td></tr>`;
   } else {
     body.innerHTML = slice.map((e, i) => {
       const badgeCls = e.kind === 'custom' ? 'origin-custom' : (e.kind === 'servant' ? 'origin-servant' : 'origin-figure');
@@ -1315,6 +1380,14 @@ function renderGlossaryTable() {
   footer.textContent = filtered.length > limit
     ? `Showing first ${limit} of ${filtered.length} matching entries — type in Search Terms to narrow results.`
     : `Showing ${filtered.length} matching ${filtered.length === 1 ? 'entry' : 'entries'}.`;
+}
+
+function clearGlossaryFilters() {
+  const searchEl = document.getElementById('gl-search');
+  const originEl = document.getElementById('gl-origin');
+  if (searchEl) searchEl.value = '';
+  if (originEl) originEl.value = 'all';
+  renderGlossaryTable();
 }
 
 function prefillGlossary(idx) {
@@ -1381,6 +1454,31 @@ function classifyLogLine(line) {
   return 'log-default';
 }
 
+function updateLogSummary() {
+  const dot = document.getElementById('log-status-dot');
+  const statusEl = document.getElementById('log-summary-status');
+  const badge = document.getElementById('log-error-badge');
+  const lastEl = document.getElementById('log-last-line');
+  const errorCount = S.logLines.filter(line => classifyLogLine(line) === 'log-error').length;
+  const running = !!S.isRunning;
+  if (dot) {
+    dot.classList.toggle('running', running);
+    dot.classList.toggle('error', !running && errorCount > 0);
+  }
+  if (statusEl) {
+    statusEl.textContent = running
+      ? (S.lastProgressLabel || 'Working...')
+      : (errorCount ? 'Completed with errors' : 'Ready');
+  }
+  if (badge) {
+    badge.textContent = `${errorCount} error${errorCount === 1 ? '' : 's'}`;
+    badge.classList.toggle('hidden', errorCount === 0);
+  }
+  if (lastEl) {
+    lastEl.textContent = S.logLines.length ? S.logLines[S.logLines.length - 1] : 'No activity yet.';
+  }
+}
+
 function appendLogLines(lines) {
   if (!lines || !lines.length) return;
   const box = document.getElementById('log-box');
@@ -1403,6 +1501,7 @@ function appendLogLines(lines) {
   if (S.logAutoScroll) {
     box.scrollTop = box.scrollHeight;
   }
+  updateLogSummary();
 }
 
 function copyLog() {
@@ -1416,6 +1515,7 @@ function clearLog() {
   if (box) box.innerHTML = '';
   S.logAutoScroll = true;
   document.getElementById('log-scroll-pill')?.classList.add('hidden');
+  updateLogSummary();
 }
 
 function resumeLogAutoScroll() {
@@ -1447,6 +1547,7 @@ async function checkUpdates() {
 function enableRefreshFromBanner() {
   if (isOffline()) return toast('Disable Offline mode first to re-download metadata.');
   document.getElementById('refresh').checked = true;
+  updateWorkspaceBadge();
   document.getElementById('update-banner').classList.add('hidden');
   toast('Enabled "Re-download metadata" for your next run.');
 }
@@ -1528,13 +1629,23 @@ async function refreshCacheStats() {
 }
 
 async function openCacheModal() {
-  document.getElementById('cache-modal')?.classList.remove('hidden');
+  const modal = document.getElementById('cache-modal');
+  if (!modal) return;
+  S.lastFocusedBeforeModal = document.activeElement;
+  modal.classList.remove('hidden');
+  document.getElementById('cache-modal-close')?.focus();
   await saveCacheDirSetting(false);
   refreshCacheStats();
 }
 
 function closeCacheModal() {
-  document.getElementById('cache-modal')?.classList.add('hidden');
+  const modal = document.getElementById('cache-modal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  modal.classList.add('hidden');
+  if (S.lastFocusedBeforeModal && typeof S.lastFocusedBeforeModal.focus === 'function') {
+    S.lastFocusedBeforeModal.focus();
+  }
+  S.lastFocusedBeforeModal = null;
 }
 
 async function clearTranslationCache() {
@@ -1573,6 +1684,7 @@ async function pollStatus() {
     S.isRunning = !!st.running;
     S.lastProgressLabel = label || 'Ready';
     updateHeaderPill();
+    updateLogSummary();
     document.getElementById('btn-run').disabled = st.running;
     document.getElementById('btn-cancel').disabled = !st.running;
     document.getElementById('btn-batch-run').disabled = st.running;
@@ -1606,6 +1718,13 @@ function bindInteractiveListeners() {
       document.getElementById('log-scroll-pill')?.classList.toggle('hidden', atBottom);
     });
   }
+  const logDock = document.getElementById('log-dock');
+  if (logDock) {
+    if (localStorage.getItem('fgo_log_open') === '0') logDock.open = false;
+    logDock.addEventListener('toggle', () => {
+      localStorage.setItem('fgo_log_open', logDock.open ? '1' : '0');
+    });
+  }
 
   const richBox = document.getElementById('rich-viewer');
   if (richBox) {
@@ -1629,9 +1748,19 @@ function bindInteractiveListeners() {
   });
   ['exclude_names', 'aliases', 'voice_form'].forEach(id => {
     const el = document.getElementById(id);
-    if (el) el.addEventListener('input', updateUnsavedIndicator);
+    if (el) el.addEventListener('input', () => {
+      updateAdvancedBadge();
+      updateUnsavedIndicator();
+    });
   });
-  ['voice_myroom', 'voice_battle', 'include_offscreen', 'include_source', 'include_chara_id', 'promote', 'group_by_chapter', 'deduplicate'].forEach(id => {
+  ['include_source', 'include_chara_id', 'promote'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', () => {
+      updateAdvancedBadge();
+      updateUnsavedIndicator();
+    });
+  });
+  ['voice_myroom', 'voice_battle', 'include_offscreen', 'group_by_chapter', 'deduplicate'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.addEventListener('change', updateUnsavedIndicator);
   });
@@ -1642,8 +1771,62 @@ function bindInteractiveListeners() {
   const trLangEl = document.getElementById('tr-lang');
   if (trLangEl) trLangEl.addEventListener('change', onTranslateLangChange);
 
+  document.addEventListener('click', ev => {
+    const menu = document.getElementById('export-menu');
+    if (menu && menu.open && !menu.contains(ev.target)) {
+      menu.removeAttribute('open');
+    }
+  });
+
   document.addEventListener('keydown', ev => {
-    if (ev.key === 'Escape') closeCacheModal();
+    const modal = document.getElementById('cache-modal');
+    const modalOpen = modal && !modal.classList.contains('hidden');
+    if (ev.key === 'Escape') {
+      if (modalOpen) {
+        closeCacheModal();
+      } else {
+        closeExportMenu();
+      }
+      return;
+    }
+    if (modalOpen && ev.key === 'Tab') {
+      const focusables = [...modal.querySelectorAll('button, input, select, textarea, [href], [tabindex]:not([tabindex="-1"])')]
+        .filter(el => !el.disabled && el.offsetParent !== null);
+      if (focusables.length) {
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ['1', '2', '3', '4'].includes(ev.key)) {
+      ev.preventDefault();
+      switchTab(['extract', 'translate', 'viewer', 'glossary'][Number(ev.key) - 1]);
+      return;
+    }
+    const tag = (ev.target?.tagName || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable;
+    if (!typing && !modalOpen && ev.key === '/') {
+      ev.preventDefault();
+      const focusIds = { extract: 'search-q', translate: 'tr-file', viewer: 'viewer-filter', glossary: 'gl-search' };
+      document.getElementById(focusIds[S.activeTab])?.focus();
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !S.isRunning && !modalOpen) {
+      if (S.activeTab === 'extract') {
+        ev.preventDefault();
+        runExtraction();
+      } else if (S.activeTab === 'translate') {
+        ev.preventDefault();
+        runTranslate();
+      }
+    }
   });
 }
 
@@ -1681,6 +1864,8 @@ async function init() {
   renderSelected();
   setSearchMode('servants');
   markProfileClean();
+  updateAdvancedBadge();
+  updateLogSummary();
   if (!isOffline()) {
     checkUpdates();
   }
