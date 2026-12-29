@@ -3,69 +3,81 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FGO Quote Parser</title>
+  <title>FGO Quote Parser · Chaldea Archive</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-<header>
+<header class="app-header">
   <div class="brand">
-    <span>FGO Quote Parser</span>
+    <span class="brand-mark" aria-hidden="true"><span></span></span>
+    <div class="brand-text">
+      <span class="brand-title">FGO Quote Parser</span>
+      <span class="brand-sub">Chaldea Archive · local workspace</span>
+    </div>
     <span class="pill" id="header-status">Ready</span>
   </div>
-  <div class="tabs">
-    <button class="tab active" data-tab="extract" onclick="switchTab('extract', this)">1. Extract</button>
-    <button class="tab" data-tab="translate" onclick="switchTab('translate', this)">2. Translate</button>
-    <button class="tab" data-tab="viewer" onclick="switchTab('viewer', this)">3. Read &amp; Search Files</button>
-    <button class="tab" data-tab="glossary" onclick="switchTab('glossary', this)">4. Glossary</button>
-  </div>
-  <button class="small" onclick="quitApp()" title="Stop the local server">Quit</button>
+  <nav class="tabs" aria-label="Workspace sections">
+    <button class="tab active" data-tab="extract" onclick="switchTab('extract', this)"><span class="tab-num">01</span><span>Extract</span></button>
+    <button class="tab" data-tab="translate" onclick="switchTab('translate', this)"><span class="tab-num">02</span><span>Translate</span></button>
+    <button class="tab" data-tab="viewer" onclick="switchTab('viewer', this)"><span class="tab-num">03</span><span>Reader</span></button>
+    <button class="tab" data-tab="glossary" onclick="switchTab('glossary', this)"><span class="tab-num">04</span><span>Glossary</span></button>
+  </nav>
+  <button class="ghost small quit-btn" onclick="quitApp()" title="Stop the local server">Quit</button>
 </header>
 
 <main>
-  <!-- Non-blocking Atlas Academy Update Banner -->
   <div id="update-banner" class="update-banner hidden">
     <span id="update-banner-text"></span>
     <div class="update-banner-actions">
       <button class="small primary" onclick="enableRefreshFromBanner()">Enable Re-download Metadata</button>
-      <button class="small" onclick="dismissUpdateBanner()">Dismiss</button>
+      <button class="small ghost" onclick="dismissUpdateBanner()">Dismiss</button>
     </div>
   </div>
 
-  <!-- Top global bar -->
-  <div class="panel">
-    <div class="row">
-      <label class="field" style="max-width:110px">Region
+  <div class="workspace-bar panel">
+    <div class="workspace-primary">
+      <label class="field field-region">Region
         <select id="region" onchange="onRegionChange()"></select>
       </label>
-      <label class="field">Cache folder
-        <input type="text" id="cache_dir" onchange="saveCacheDirSetting()" />
-      </label>
-      <label class="check top-check" id="refresh-wrap">
-        <input type="checkbox" id="refresh" /> Re-download metadata
-      </label>
-      <label class="check top-check offline-check" title="Use local cache only and never contact Atlas Academy or remote translators">
+      <label class="check offline-check" title="Use local cache only and never contact Atlas Academy or remote translators">
         <input type="checkbox" id="offline_mode" onchange="onOfflineToggle()" /> Offline mode (cache only)
       </label>
-      <button style="margin-top:14px" onclick="openCacheModal()">Cache Info</button>
-      <button style="margin-top:14px" onclick="openPath('output_dir')">Open Output Folder</button>
+      <button class="ghost small" onclick="openCacheModal()">Cache Info</button>
+      <button class="ghost small" onclick="openPath('output_dir')">Open Output Folder</button>
     </div>
+    <details class="workspace-details" id="workspace-details">
+      <summary>
+        <span class="summary-title">Workspace</span>
+        <span id="workspace-refresh-badge" class="summary-badge warn hidden" title="Re-download metadata is enabled for the next run">Re-download on</span>
+      </summary>
+      <div class="workspace-details-body">
+        <label class="field">Cache folder
+          <input type="text" id="cache_dir" onchange="saveCacheDirSetting()" />
+        </label>
+        <label class="check" id="refresh-wrap">
+          <input type="checkbox" id="refresh" onchange="updateWorkspaceBadge()" /> Re-download metadata
+        </label>
+      </div>
+    </details>
   </div>
 
   <!-- TAB 1: EXTRACT -->
-  <section id="tab-extract">
-    <div class="grid-2">
-      <!-- Left: Search + Selection -->
-      <div>
-        <div class="panel">
-          <h3>
-            <span>Find Characters</span>
+  <section id="tab-extract" class="tab-panel">
+    <div class="grid-2 extract-grid">
+      <div class="stack">
+        <div class="panel panel-primary">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">Character lookup</span>
+              <h3>Find Characters</h3>
+            </div>
             <span class="hint" id="search-msg">Search servants or NPC figure IDs (works across languages)</span>
-          </h3>
+          </div>
           <div class="subtabs">
             <button class="subtab active" id="sub-servants" onclick="setSearchMode('servants')">Find Servant</button>
             <button class="subtab" id="sub-figures" onclick="setSearchMode('figures')">Find NPC / Figure ID</button>
           </div>
-          <div class="row">
+          <div class="row search-row">
             <input type="text" id="search-q" placeholder="e.g. Morgan, Olga, 4000100..." onkeydown="if(event.key==='Enter') doSearch()" />
             <button class="primary" onclick="doSearch()">Search</button>
           </div>
@@ -78,29 +90,35 @@
         </div>
 
         <div class="panel">
-          <h3>
-            <span>Selected Servants (merged into one run)</span>
-            <button class="small" onclick="clearSelected()">Clear all</button>
-          </h3>
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">Run roster</span>
+              <h3>Selected Servants <span class="count-pill" id="selected-count">0</span></h3>
+            </div>
+            <button class="small ghost" onclick="clearSelected()">Clear all</button>
+          </div>
           <div class="chips" id="selected-chips"></div>
-          <div class="hint" style="margin-top:6px">
+          <div class="hint selected-tip">
             Tip: In <b>Find NPC / Figure ID</b>, you can search in English even when Region is <b>JP</b> (cross-references cached regions + auto-translates your search term).
           </div>
         </div>
       </div>
 
-      <!-- Right: Options + Profiles + Run -->
-      <div>
+      <div class="stack">
         <div class="panel">
-          <h3>Options</h3>
-          <label class="check"><input type="checkbox" id="voice_myroom" checked /> Include My Room voice lines (Bond, conversations, level-up)</label>
-          <label class="check"><input type="checkbox" id="voice_battle" checked /> Include Battle voice lines (Attacks, skills, Noble Phantasms)</label>
-          <label class="check"><input type="checkbox" id="include_offscreen" checked /> Include off-screen dialogue (quotes without on-screen sprite)</label>
-          <label class="check"><input type="checkbox" id="promote" /> Promote uncertain lines from scripts with confirmed lines</label>
-          <label class="check"><input type="checkbox" id="group_by_chapter" /> Group by Story Chapter / Event</label>
-          <label class="check"><input type="checkbox" id="deduplicate" /> Remove duplicate lines</label>
-          <label class="check"><input type="checkbox" id="include_chara_id" /> Include character ID next to speaker name (e.g. [Name] [ID])</label>
-          <label class="check"><input type="checkbox" id="include_source" /> Include source tags in output files (for debugging)</label>
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">Capture</span>
+              <h3>Options</h3>
+            </div>
+          </div>
+          <div class="option-grid">
+            <label class="check"><input type="checkbox" id="voice_myroom" checked /> Include My Room voice lines (Bond, conversations, level-up)</label>
+            <label class="check"><input type="checkbox" id="voice_battle" checked /> Include Battle voice lines (Attacks, skills, Noble Phantasms)</label>
+            <label class="check"><input type="checkbox" id="include_offscreen" checked /> Include off-screen dialogue (quotes without on-screen sprite)</label>
+            <label class="check"><input type="checkbox" id="group_by_chapter" /> Group by Story Chapter / Event</label>
+            <label class="check"><input type="checkbox" id="deduplicate" /> Remove duplicate lines</label>
+          </div>
 
           <div class="catchup-box" id="catchup-wrap">
             <label class="check" style="margin:0;font-weight:600">
@@ -112,38 +130,50 @@
             </div>
           </div>
 
-          <div class="row" style="margin-top:8px">
-            <span class="hint" style="min-width:115px">Story-only figures:</span>
-            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="auto" checked /> auto</label>
-            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="all" /> all</label>
-            <label class="check" style="margin:0"><input type="radio" name="story_mode" value="none" /> none</label>
+          <div class="row story-row">
+            <span class="field-label">Story-only figures:</span>
+            <label class="check inline-check"><input type="radio" name="story_mode" value="auto" checked /> auto</label>
+            <label class="check inline-check"><input type="radio" name="story_mode" value="all" /> all</label>
+            <label class="check inline-check"><input type="radio" name="story_mode" value="none" /> none</label>
           </div>
 
-          <div class="row" style="margin-top:8px">
-            <label class="field">Voice form filter <input type="text" id="voice_form" placeholder="e.g. Morgan, Stage 3, or 2" /></label>
-            <label class="field">Force figure IDs <input type="text" id="force_ids" placeholder="e.g. 98005000 1098334800" /></label>
-          </div>
-          <div class="row">
-            <label class="field">Exclude figure IDs <input type="text" id="exclude_ids" placeholder="space or comma separated" /></label>
-            <label class="field">Exclude names <input type="text" id="exclude_names" placeholder="e.g. Summer Lion King, Aesc" /></label>
-          </div>
-          <div class="row">
-            <label class="field">Extra aliases (comma separated) <input type="text" id="aliases" placeholder="e.g. オルガマリー, 所長" /></label>
-          </div>
+          <details class="advanced-box" id="advanced-options">
+            <summary>
+              <span class="summary-title">Advanced extraction</span>
+              <span id="advanced-badge" class="summary-badge hidden"></span>
+            </summary>
+            <div class="advanced-body">
+              <div class="option-grid">
+                <label class="check"><input type="checkbox" id="promote" /> Promote uncertain lines from scripts with confirmed lines</label>
+                <label class="check"><input type="checkbox" id="include_chara_id" /> Include character ID next to speaker name (e.g. [Name] [ID])</label>
+                <label class="check"><input type="checkbox" id="include_source" /> Include source tags in output files (for debugging)</label>
+              </div>
+              <div class="advanced-grid">
+                <label class="field">Voice form filter <input type="text" id="voice_form" placeholder="e.g. Morgan, Stage 3, or 2" /></label>
+                <label class="field">Force figure IDs <input type="text" id="force_ids" placeholder="e.g. 98005000 1098334800" /></label>
+                <label class="field">Exclude figure IDs <input type="text" id="exclude_ids" placeholder="space or comma separated" /></label>
+                <label class="field">Exclude names <input type="text" id="exclude_names" placeholder="e.g. Summer Lion King, Aesc" /></label>
+                <label class="field field-wide">Extra aliases (comma separated) <input type="text" id="aliases" placeholder="e.g. オルガマリー, 所長" /></label>
+              </div>
+            </div>
+          </details>
         </div>
 
+
         <div class="panel">
-          <h3>
-            <span>Profiles</span>
-            <span id="profile-unsaved-hint" class="badge-unsaved hidden">* Unsaved changes</span>
-          </h3>
-          <div class="row">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">Presets</span>
+              <h3>Profiles <span id="profile-unsaved-hint" class="badge-unsaved hidden">* Unsaved changes</span></h3>
+            </div>
+            <button class="small ghost" onclick="openPath('profiles_dir')">Folder</button>
+          </div>
+          <div class="row profile-row">
             <select id="profile-select" style="flex:1"></select>
-            <button onclick="loadProfile()">Load</button>
-            <button id="btn-profile-save" onclick="saveProfile()">Save</button>
-            <button onclick="newProfile()">+ New</button>
-            <button class="danger" onclick="deleteProfile()">Delete</button>
-            <button onclick="openPath('profiles_dir')">Folder</button>
+            <button class="small" onclick="loadProfile()">Load</button>
+            <button class="small primary" id="btn-profile-save" onclick="saveProfile()">Save</button>
+            <button class="small ghost" onclick="newProfile()">+ New</button>
+            <button class="small danger" onclick="deleteProfile()">Delete</button>
           </div>
 
           <details class="batch-box" id="batch-details">
@@ -151,113 +181,158 @@
             <div class="hint" style="margin-top:4px">Run multiple saved profiles sequentially using the active Region and Translate tab settings.</div>
             <div class="batch-list" id="batch-list"></div>
             <div class="row">
-              <button class="small" onclick="selectAllBatch(true)">Select All</button>
-              <button class="small" onclick="selectAllBatch(false)">Clear</button>
-              <button class="primary small" id="btn-batch-run" onclick="runBatch()">▶ Batch Run Selected</button>
+              <button class="small ghost" onclick="selectAllBatch(true)">Select All</button>
+              <button class="small ghost" onclick="selectAllBatch(false)">Clear</button>
+              <button class="small primary" id="btn-batch-run" onclick="runBatch()">▶ Batch Run Selected</button>
             </div>
           </details>
         </div>
 
-        <div class="panel">
-          <h3>Output &amp; Run</h3>
+        <div class="panel run-panel">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">Output</span>
+              <h3>Output &amp; Run</h3>
+            </div>
+          </div>
           <div class="row">
             <input type="text" id="out_file" placeholder="output/character_NA.txt" />
           </div>
-          <div class="row">
-            <button class="primary" id="btn-run" onclick="runExtraction()">▶ Run Extraction</button>
+          <div class="row run-actions">
+            <button class="primary run-btn" id="btn-run" onclick="runExtraction()">▶ Run Extraction</button>
             <button class="danger" id="btn-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
-            <button onclick="viewSibling('')">Quotes</button>
-            <button onclick="viewSibling('_review')">Review</button>
-            <button onclick="viewSibling('_report')">Report</button>
-            <button onclick="viewSibling('_voices')">Voices</button>
+          </div>
+          <div class="result-actions">
+            <span class="field-label">Open results:</span>
+            <button class="small ghost" onclick="viewSibling('')">Quotes</button>
+            <button class="small ghost" onclick="viewSibling('_review')">Review</button>
+            <button class="small ghost" onclick="viewSibling('_report')">Report</button>
+            <button class="small ghost" onclick="viewSibling('_voices')">Voices</button>
           </div>
           <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
-          <div class="hint" id="progress-text">Ready.</div>
+          <div class="hint progress-text" id="progress-text">Ready.</div>
         </div>
       </div>
     </div>
   </section>
 
+
   <!-- TAB 2: TRANSLATE -->
-  <section id="tab-translate" class="hidden">
-    <div class="panel">
-      <h3>Auto-Translate Extracted File (Also Configures JP Catch-Up Engine)</h3>
-      <div class="row">
-        <label class="field">File to translate (from output/)
-          <select id="tr-file"></select>
-        </label>
-        <label class="field" style="max-width:200px">Target Language
-          <select id="tr-lang"></select>
-        </label>
-        <label class="field" style="max-width:260px">Translation Engine
-          <select id="tr-engine" onchange="onEngineChange()">
-            <option value="google">Google Translate (Free — no API key)</option>
-            <option value="deepl">DeepL API (Free Developer 1M chars / Pro)</option>
-            <option value="llm">Local AI / OpenAI-Compatible (Ollama, LM Studio)</option>
-          </select>
-        </label>
+  <section id="tab-translate" class="hidden tab-panel">
+    <div class="panel panel-primary">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow">Translation studio</span>
+          <h3>Translate a Quote File</h3>
+        </div>
+        <span class="hint">The selected engine and keys also power JP catch-up during extraction.</span>
       </div>
 
-      <div id="tr-deepl-box" class="row hidden">
-        <label class="field">DeepL API Key (stored only in your browser, never committed to GitHub)
-          <input type="password" id="tr-deepl-key" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx" oninput="localStorage.setItem('fgo_deepl_key', this.value)" />
-        </label>
+      <div id="translate-empty" class="empty-state compact hidden">
+        <div class="empty-mark">文</div>
+        <div>
+          <strong>No quote files yet</strong>
+          <p>Run an extraction first, then return here to translate the output into another language.</p>
+          <button class="small primary" onclick="switchTab('extract', document.querySelector('[data-tab=extract]'))">Go to Extract →</button>
+        </div>
       </div>
 
-      <div id="tr-llm-box" class="row hidden">
-        <label class="field">Base URL
-          <input type="text" id="tr-llm-url" value="http://localhost:11434/v1" oninput="localStorage.setItem('fgo_llm_url', this.value)" />
-        </label>
-        <label class="field" style="max-width:220px">Model Name
-          <input type="text" id="tr-llm-model" value="llama3.1" oninput="localStorage.setItem('fgo_llm_model', this.value)" />
-        </label>
-        <label class="field" style="max-width:240px">API Key (optional for Ollama)
-          <input type="password" id="tr-llm-key" placeholder="optional" oninput="localStorage.setItem('fgo_llm_key', this.value)" />
-        </label>
+      <div class="translate-grid">
+        <div class="subpanel">
+          <div class="subpanel-head"><span class="eyebrow">Source</span><h4>File &amp; language</h4></div>
+          <div class="row">
+            <label class="field">File to translate (from output/)
+              <select id="tr-file"></select>
+            </label>
+          </div>
+          <div class="row">
+            <label class="field">Target Language
+              <select id="tr-lang"></select>
+            </label>
+            <label class="field">Translation Engine
+              <select id="tr-engine" onchange="onEngineChange()">
+                <option value="google">Google Translate (Free — no API key)</option>
+                <option value="deepl">DeepL API (Free Developer 1M chars / Pro)</option>
+                <option value="llm">Local AI / OpenAI-Compatible (Ollama, LM Studio)</option>
+              </select>
+            </label>
+          </div>
+          <div class="row option-inline">
+            <label class="check inline-check"><input type="checkbox" id="tr-speakers" checked /> Translate speaker names</label>
+            <label class="check inline-check"><input type="checkbox" id="tr-bilingual" /> Bilingual output (keep original line above translation)</label>
+          </div>
+        </div>
+
+        <div class="subpanel">
+          <div class="subpanel-head"><span class="eyebrow">Engine</span><h4>Connection &amp; credentials</h4></div>
+          <div id="tr-deepl-box" class="row hidden">
+            <label class="field">DeepL API Key (stored only in your browser, never committed to GitHub)
+              <input type="password" id="tr-deepl-key" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx" oninput="localStorage.setItem('fgo_deepl_key', this.value)" />
+            </label>
+          </div>
+          <div id="tr-llm-box" class="row hidden">
+            <label class="field">Base URL
+              <input type="text" id="tr-llm-url" value="http://localhost:11434/v1" oninput="localStorage.setItem('fgo_llm_url', this.value)" />
+            </label>
+            <label class="field">Model Name
+              <input type="text" id="tr-llm-model" value="llama3.1" oninput="localStorage.setItem('fgo_llm_model', this.value)" />
+            </label>
+            <label class="field">API Key (optional for Ollama)
+              <input type="password" id="tr-llm-key" placeholder="optional" oninput="localStorage.setItem('fgo_llm_key', this.value)" />
+            </label>
+          </div>
+          <div class="engine-note">
+            <span class="lock-dot" aria-hidden="true"></span>
+            <span>Keys stay in this browser's <code>localStorage</code> and are sent only to the local server for the active translation request.</span>
+          </div>
+        </div>
       </div>
 
-      <div class="row">
-        <label class="check" style="margin:0"><input type="checkbox" id="tr-speakers" checked /> Translate speaker names</label>
-        <label class="check" style="margin:0"><input type="checkbox" id="tr-bilingual" /> Bilingual output (keep original line above translation)</label>
+      <div class="run-bar">
+        <div class="row run-actions">
+          <button class="primary run-btn" id="btn-tr-run" onclick="runTranslate()">🌐 Start Translation</button>
+          <button class="danger" id="btn-tr-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
+          <button class="ghost" onclick="openLastTranslated()">Open Translated File</button>
+        </div>
+        <div class="progress-wrap"><div class="progress-bar" id="tr-progress-bar"></div></div>
+        <div class="hint progress-text" id="tr-progress-text">Translations are cached locally in .fgo_cache/translations/ so re-runs skip already-translated lines.</div>
       </div>
-
-      <div class="row" style="margin-top:10px">
-        <button class="primary" id="btn-tr-run" onclick="runTranslate()">🌐 Start Translation</button>
-        <button class="danger" id="btn-tr-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
-        <button onclick="openLastTranslated()">Open Translated File</button>
-      </div>
-      <div class="progress-wrap"><div class="progress-bar" id="tr-progress-bar"></div></div>
-      <div class="hint" id="tr-progress-text">Translations are cached locally in .fgo_cache/translations/ so re-runs skip already-translated lines.</div>
     </div>
   </section>
 
+
   <!-- TAB 3: VIEWER -->
-  <section id="tab-viewer" class="hidden">
-    <div class="panel">
-      <h3>
-        <span>Read &amp; Filter Output Files</span>
+  <section id="tab-viewer" class="hidden tab-panel">
+    <div class="panel panel-primary reader-panel">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow">Archive reader</span>
+          <h3>Read &amp; Search Files</h3>
+        </div>
         <span class="hint" id="viewer-meta">Select a file below</span>
-      </h3>
-      <div class="row">
+      </div>
+      <div class="row reader-top-row">
         <select id="viewer-select" style="flex:1;min-width:220px" onchange="loadViewerFile(this.value)"></select>
         <select id="viewer-chapter" class="hidden" style="max-width:290px" onchange="jumpToViewerChapter(this.value)" title="Jump to a ## Chapter / Event section"></select>
         <input type="text" id="viewer-filter" style="max-width:240px" placeholder="Filter lines..." oninput="onViewerFilterInput()" />
       </div>
       <div class="row viewer-toolbar">
-        <div class="seg-toggle" id="viewer-mode-toggle">
+        <div class="seg-toggle hidden" id="viewer-mode-toggle">
           <button class="small active" id="btn-mode-rich" onclick="setViewerMode('rich')">Rich Reader</button>
           <button class="small" id="btn-mode-raw" onclick="setViewerMode('raw')">Raw Text</button>
         </div>
         <button class="small primary" id="btn-viewer-translate" onclick="translateCurrentViewerFile()" title="Open this file in the Translate tab">🌐 Translate This File</button>
-        <div class="export-group">
-          <span class="hint">Export:</span>
-          <button class="small" onclick="exportViewer('json')">JSON</button>
-          <button class="small" onclick="exportViewer('csv')">CSV</button>
-          <button class="small" onclick="exportViewer('md')">Markdown</button>
-        </div>
+        <details class="export-menu" id="export-menu">
+          <summary class="button-like small">Export ▾</summary>
+          <div class="export-menu-list">
+            <button class="small ghost" onclick="exportViewer('json')">JSON</button>
+            <button class="small ghost" onclick="exportViewer('csv')">CSV</button>
+            <button class="small ghost" onclick="exportViewer('md')">Markdown</button>
+          </div>
+        </details>
         <div class="viewer-right-actions">
-          <button class="small" onclick="copyViewer()">Copy</button>
-          <button class="small" onclick="openPath('viewer')">Open in Notepad</button>
+          <button class="small ghost" onclick="copyViewer()">Copy</button>
+          <button class="small ghost" onclick="openPath('viewer')">Open in Editor</button>
         </div>
       </div>
       <div id="report-bar" class="report-bar hidden">
@@ -265,31 +340,42 @@
         <button class="small primary" onclick="switchTab('extract', document.querySelector('[data-tab=extract]'))">Go to Extract →</button>
       </div>
       <div id="rich-hint-bar" class="rich-hint-bar hidden">
-        <span>Tip: Click any <b>[Speaker]</b> pill to jump to <b>4. Glossary</b> and pre-fill a custom translation override.</span>
+        <span>Tip: Click any <b>[Speaker]</b> pill to jump to <b>Glossary</b> and pre-fill a custom translation override.</span>
         <span class="hint" id="rich-page-info"></span>
+      </div>
+      <div id="viewer-empty" class="empty-state">
+        <div class="empty-mark">読</div>
+        <div>
+          <strong>Choose a file to begin reading</strong>
+          <p>Output files from extraction and translation appear in the selector above. Rich Reader paginates large files and keeps chapter navigation close.</p>
+        </div>
       </div>
       <pre class="viewer hidden" id="viewer-box"></pre>
       <div class="rich-load-more hidden" id="raw-load-more"></div>
-      <div class="rich-viewer" id="rich-viewer"></div>
+      <div class="rich-viewer hidden" id="rich-viewer"></div>
       <div class="report-viewer hidden" id="report-viewer"></div>
     </div>
   </section>
 
+
   <!-- TAB 4: GLOSSARY -->
-  <section id="tab-glossary" class="hidden">
-    <div class="panel">
-      <h3>
-        <span>3-Layer Translation Glossary</span>
+  <section id="tab-glossary" class="hidden tab-panel">
+    <div class="panel panel-primary">
+      <div class="panel-head">
+        <div>
+          <span class="eyebrow">Name memory</span>
+          <h3>3-Layer Translation Glossary</h3>
+        </div>
         <span class="hint" id="glossary-stats">Auto-built from cached Atlas Servant &amp; Cross-Region Figure IDs + custom glossary.json</span>
-      </h3>
-      <div class="row">
-        <label class="field" style="max-width:200px">Target Language
+      </div>
+      <div class="row glossary-filter-row">
+        <label class="field field-narrow">Target Language
           <select id="gl-lang" onchange="loadGlossary()"></select>
         </label>
         <label class="field">Search Terms
           <input type="text" id="gl-search" placeholder="Filter by Japanese/source term, translation, or figure ID..." oninput="renderGlossaryTable()" />
         </label>
-        <label class="field" style="max-width:170px">Source Filter
+        <label class="field field-narrow">Source Filter
           <select id="gl-origin" onchange="renderGlossaryTable()">
             <option value="all">All layers</option>
             <option value="custom">Custom overrides</option>
@@ -297,30 +383,34 @@
             <option value="figure">Figures (auto)</option>
           </select>
         </label>
-        <button style="margin-top:16px" onclick="loadGlossary()">Refresh</button>
-        <button style="margin-top:16px" onclick="openPath('glossary_file')">Open glossary.json</button>
+        <button class="small ghost" onclick="loadGlossary()">Refresh</button>
+        <button class="small ghost" onclick="openPath('glossary_file')">Open glossary.json</button>
       </div>
 
-      <div class="catchup-box" style="margin-top:10px">
-        <div class="hint" style="margin-bottom:6px"><b>Add or Override Custom Glossary Entry</b> (saved to <code>glossary.json</code>; always takes highest priority)</div>
-        <div class="row">
+      <div class="subpanel glossary-add">
+        <div class="subpanel-head">
+          <span class="eyebrow">Custom override</span>
+          <h4>Add or override a name</h4>
+        </div>
+        <div class="row glossary-add-row">
           <label class="field">Source Term (e.g. アルトリア or オルガマリー)
             <input type="text" id="gl-src" placeholder="Exact speaker or term" />
           </label>
           <label class="field">Preferred Translation (e.g. Artoria or Olga Marie)
             <input type="text" id="gl-dst" placeholder="Target name" onkeydown="if(event.key==='Enter') addGlossaryEntry()" />
           </label>
-          <label class="field" style="max-width:190px">Applies To
+          <label class="field field-narrow">Applies To
             <select id="gl-scope">
               <option value="lang">Selected target language</option>
               <option value="*">All languages (*)</option>
             </select>
           </label>
-          <button class="primary" style="margin-top:16px" onclick="addGlossaryEntry()">+ Save Override</button>
+          <button class="primary" onclick="addGlossaryEntry()">+ Save Override</button>
         </div>
+        <div class="hint">Saved to <code>glossary.json</code>; custom entries always take highest priority.</div>
       </div>
 
-      <div class="table-wrap tall" style="margin-top:10px">
+      <div class="table-wrap tall glossary-table">
         <table>
           <thead>
             <tr>
@@ -337,26 +427,40 @@
     </div>
   </section>
 
-  <!-- Shared Log -->
-  <div class="panel">
-    <h3>
-      <span>Activity Log</span>
-      <div class="log-actions">
-        <button class="xs hidden" id="log-scroll-pill" onclick="resumeLogAutoScroll()" title="Jump to latest log line">↓ Auto-scroll paused</button>
-        <button class="small" onclick="copyLog()">Copy</button>
-        <button class="small" onclick="clearLog()">Clear</button>
+
+  <!-- Shared Activity Log -->
+  <details class="panel log-dock" id="log-dock" open>
+    <summary class="log-summary">
+      <span class="log-title"><span class="log-dot" id="log-status-dot" aria-hidden="true"></span> Activity Log</span>
+      <span class="log-summary-meta">
+        <span class="log-status-text" id="log-summary-status">Ready</span>
+        <span class="summary-badge danger hidden" id="log-error-badge"></span>
+        <span class="log-last" id="log-last-line">No activity yet.</span>
+      </span>
+    </summary>
+    <div class="log-body">
+      <div class="log-toolbar">
+        <span class="hint">Job output, cache notices, and warnings appear here.</span>
+        <div class="log-actions">
+          <button class="xs hidden" id="log-scroll-pill" onclick="resumeLogAutoScroll()" title="Jump to latest log line">↓ Auto-scroll paused</button>
+          <button class="small ghost" onclick="copyLog()">Copy</button>
+          <button class="small ghost" onclick="clearLog()">Clear</button>
+        </div>
       </div>
-    </h3>
-    <div class="log" id="log-box"></div>
-  </div>
+      <div class="log" id="log-box"></div>
+    </div>
+  </details>
 </main>
 
 <!-- Cache Info Modal -->
 <div id="cache-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeCacheModal()">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cache-modal-title">
     <div class="modal-header">
-      <h3 id="cache-modal-title">Local Cache Info</h3>
-      <button class="small" onclick="closeCacheModal()">Close</button>
+      <div>
+        <span class="eyebrow">Local storage</span>
+        <h3 id="cache-modal-title">Cache Info</h3>
+      </div>
+      <button class="small ghost" id="cache-modal-close" onclick="closeCacheModal()">Close</button>
     </div>
     <div class="hint" id="cache-modal-path" style="margin-bottom:10px"></div>
     <div id="cache-modal-body" class="modal-body">
@@ -365,17 +469,15 @@
     <div class="modal-footer">
       <button class="danger" id="btn-clear-tr-cache" onclick="clearTranslationCache()">Clear Translation Cache</button>
       <div class="modal-footer-right">
-        <button onclick="refreshCacheStats()">Refresh</button>
+        <button class="ghost" onclick="refreshCacheStats()">Refresh</button>
         <button class="primary" onclick="closeCacheModal()">Done</button>
       </div>
     </div>
   </div>
 </div>
 
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body>
 </html>
-
-
 

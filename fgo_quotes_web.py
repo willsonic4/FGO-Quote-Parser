@@ -1092,6 +1092,12 @@ class Handler(BaseHTTPRequestHandler):
             if not _path_is_allowed(resolved):
                 self._send_json({"error": "Path is outside the allowed folders."}, status=403)
                 return
+            if resolved in (OUTPUT_DIR.resolve(), fgo_quotes.PROFILES_DIR.resolve()):
+                try:
+                    resolved.mkdir(parents=True, exist_ok=True)
+                except OSError as err:
+                    self._send_json({"error": f"Could not create folder: {err}"}, status=500)
+                    return
             if resolved == fgo_quotes.GLOSSARY_FILE.resolve() and not resolved.exists():
                 try:
                     fgo_quotes._atomic_write_text(resolved, "{}\n")
