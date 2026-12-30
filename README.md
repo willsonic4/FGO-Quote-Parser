@@ -2,6 +2,26 @@
 
 A local, point-and-click browser app and v2 extraction engine for pulling Fate/Grand Order story dialogue, event scripts, and voice lines from the [Atlas Academy API](https://api.atlasacademy.io/)—with multi-region **JP catch-up**, built-in translation, a **3-layer dynamic glossary**, and reusable character profiles.
 
+## Screenshots
+
+**Scene Mode & Official Voice Player**
+<img width="1917" height="913" alt="image" src="https://github.com/user-attachments/assets/336d8b71-e37a-4107-8a16-427a88d026f1" />
+
+**Extract Workstation & Servant Registry**
+<img width="1916" height="916" alt="image" src="https://github.com/user-attachments/assets/95215644-aee3-4de1-a863-ec5ea0a6e548" />
+
+**Rich Reader & Context Lens**
+<img width="1917" height="920" alt="image" src="https://github.com/user-attachments/assets/23e99078-8694-4fb0-8faa-315bb403c997" />
+
+**Character Research Pack & SillyTavern Export Studio**
+<img width="1916" height="913" alt="image" src="https://github.com/user-attachments/assets/dd0a14a1-fa50-426c-acaf-c9ca244b4a5a" />
+
+**Auto Translation Studio**
+<img width="1916" height="917" alt="image" src="https://github.com/user-attachments/assets/90a23fa1-181e-4ec7-b640-a663f8b989e5" />
+
+**Translation Glossary**
+<img width="1913" height="913" alt="image" src="https://github.com/user-attachments/assets/51de58c1-23e7-4dbf-8162-d85d6f719539" />
+
 ## Features
 
 - **One-Click Local Browser App** — Double-click `RUN ME.bat` on Windows (or run `python fgo_quotes_web.py`). Zero frontend build steps, no Node/npm, no Flask/FastAPI—just Python's standard library + `requests`.
@@ -118,12 +138,4 @@ python fgo_quotes.py --region NA --profile altria_demo --save-profile --servant-
 python fgo_quotes.py --region NA --profile altria_demo --offline --out output/altria_demo_offline.txt
 python fgo_quotes.py --region NA --servant-id 800100 --jp-catchup --out output/mash_NA.txt
 ```
-
-<img width="2537" height="1232" alt="image" src="https://github.com/user-attachments/assets/c77df3ee-29aa-4193-b3f3-6c12b958d372" />
-
-<img width="2557" height="1236" alt="image" src="https://github.com/user-attachments/assets/3a2fec47-8db6-40b5-8ea3-9e60e6b5f329" />
-
-<img width="2540" height="1237" alt="image" src="https://github.com/user-attachments/assets/41fc73b7-709b-4aca-953a-db82471c0055" />
-
-<img width="2535" height="1231" alt="image" src="https://github.com/user-attachments/assets/51c61cda-6266-4683-9682-e348df59999e" />
 
