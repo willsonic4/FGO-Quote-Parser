@@ -13,6 +13,7 @@ import sys
 import threading
 import unicodedata
 import webbrowser
+from collections import defaultdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,6 +35,8 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/reader_extras.js": ("reader_extras.js", "application/javascript; charset=utf-8"),
+    "/pass2_extras.js": ("pass2_extras.js", "application/javascript; charset=utf-8"),
 }
 
 MAX_JSON_BODY = 2 * 1024 * 1024
@@ -141,6 +144,283 @@ def _configured_cache_dir() -> str:
 
 def _effective_offline(request_flag: bool = False) -> bool:
     return bool(load_settings().get("offline", False)) or bool(request_flag)
+
+
+_LOCAL_JSON_CACHE: Dict[str, Tuple[Tuple[int, int], Any]] = {}
+_LOCAL_JSON_LOCK = threading.Lock()
+
+
+def _load_local_json(path: Path) -> Any:
+    """Read a cached JSON file without ever touching the network."""
+    if not path.exists() or not path.is_file():
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = str(path.resolve())
+    sig = (stat.st_mtime_ns, stat.st_size)
+    cacheable = stat.st_size <= 8 * 1024 * 1024
+    if cacheable:
+        with _LOCAL_JSON_LOCK:
+            cached = _LOCAL_JSON_CACHE.get(key)
+            if cached and cached[0] == sig:
+                return cached[1]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if cacheable:
+        with _LOCAL_JSON_LOCK:
+            _LOCAL_JSON_CACHE[key] = (sig, data)
+    return data
+
+
+def _norm_name(value: str) -> str:
+    return unicodedata.normalize("NFKC", str(value or "")).strip().casefold()
+
+
+_INTERNAL_FIGURE_MARKERS = (
+    "演出用", "拡大", "シルエット", "ダミー", "エフェクト",
+    "_effects", "_closeup", "_enlarged", "(silhouette",
+)
+
+
+def _is_noise_figure_name(value: str) -> bool:
+    key = unicodedata.normalize("NFKC", str(value or "")).strip().casefold()
+    if not key or fgo_quotes.is_masked_name(key) or key in fgo_quotes.GENERIC_NAMES:
+        return True
+    return any(marker in key for marker in _INTERNAL_FIGURE_MARKERS)
+
+
+def _servant_rows(cache_dir: str, region: str) -> List[dict]:
+    exports = Path(cache_dir) / region / "Exports"
+    basic = _load_local_json(exports / "basic_servant.json")
+    if not isinstance(basic, list):
+        return []
+    english = _load_local_json(exports / "basic_servant_lang_en.json")
+    english_names = {
+        item.get("id"): item.get("name", "")
+        for item in (english if isinstance(english, list) else [])
+        if isinstance(item, dict)
+    }
+    rows: List[dict] = []
+    for record in basic:
+        if not isinstance(record, dict) or "id" not in record:
+            continue
+        sid = str(record.get("id"))
+        rows.append({
+            "id": sid,
+            "name": str(record.get("name", "") or ""),
+            "name_en": str(record.get("_name_en") or english_names.get(record.get("id"), "") or ""),
+            "face": str(record.get("face", "") or ""),
+            "className": str(record.get("className", "") or ""),
+            "rarity": int(record.get("rarity") or 0),
+        })
+    return rows
+
+
+def _as_id_list(value: Any, limit: int = 200) -> List[str]:
+    if isinstance(value, str):
+        items = re.split(r"[\s,]+", value)
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        items = []
+    out: List[str] = []
+    for item in items:
+        text = str(item).strip()
+        if text.isdigit() and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _as_name_list(value: Any, limit: int = 200) -> List[str]:
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        items = []
+    out: List[str] = []
+    for item in items:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _build_preflight(
+    cache_dir: str,
+    region: str,
+    servant_ids: List[str],
+    chara_ids: List[str],
+    exclude_chara_ids: List[str],
+    exclude_names: List[str],
+    aliases: List[str],
+    story_figures: str,
+) -> dict:
+    exports = Path(cache_dir) / region / "Exports"
+    script_index = _load_local_json(exports / "script_index.json")
+    figure_index = _load_local_json(exports / "figure_index.json")
+    nice_servants = _load_local_json(exports / "nice_servant.json")
+    script_index = script_index if isinstance(script_index, dict) else {}
+    figure_index = figure_index if isinstance(figure_index, dict) else {}
+    warnings: List[str] = []
+
+    selected_ids = {str(x) for x in servant_ids}
+    forced_ids = set(chara_ids)
+    excluded_ids = set(exclude_chara_ids)
+    selected_aliases: set = set()
+    allowed_ids = set(forced_ids)
+
+    nice_by_id: Dict[str, dict] = {}
+    if isinstance(nice_servants, list):
+        nice_by_id = {
+            str(rec.get("id")): rec
+            for rec in nice_servants
+            if isinstance(rec, dict) and "id" in rec
+        }
+    else:
+        warnings.append("nice_servant.json is not cached; figure ownership checks are limited.")
+
+    for sid in sorted(selected_ids):
+        record = nice_by_id.get(sid)
+        if not record:
+            continue
+        for fid, origin in fgo_quotes.servant_figure_ids(record).items():
+            if story_figures == "none" and fgo_quotes.is_story_origin(origin):
+                continue
+            allowed_ids.add(str(fid))
+        for name in fgo_quotes.servant_names(record):
+            key = fgo_quotes.normalize_name(name, False)
+            if key and not fgo_quotes.is_masked_name(key) and key not in fgo_quotes.GENERIC_NAMES:
+                selected_aliases.add(key)
+
+    allowed_ids -= excluded_ids
+    excluded_names_norm = {
+        fgo_quotes.normalize_name(name, False) for name in exclude_names if str(name).strip()
+    }
+    user_aliases = {
+        fgo_quotes.normalize_name(name, False) for name in aliases if str(name).strip()
+    }
+    effective_aliases = (selected_aliases | user_aliases) - excluded_names_norm
+    for fid in allowed_ids:
+        for pair in figure_index.get(fid, []) or []:
+            if isinstance(pair, (list, tuple)) and pair:
+                raw_name = str(pair[0])
+                if _is_noise_figure_name(raw_name):
+                    continue
+                key = fgo_quotes.normalize_name(raw_name, False)
+                if key:
+                    effective_aliases.add(key)
+
+    name_to_ids: Dict[str, set] = defaultdict(set)
+    candidate_scripts = 0
+    for entry in script_index.values():
+        if not isinstance(entry, dict):
+            continue
+        c_ids = set()
+        for pair in entry.get("c") or []:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                continue
+            cid = str(pair[0])
+            c_ids.add(cid)
+            key = fgo_quotes.normalize_name(str(pair[1]), False)
+            if key and not fgo_quotes.is_masked_name(key):
+                name_to_ids[key].add(cid)
+        speaker_keys = {
+            fgo_quotes.normalize_name(s, False)
+            for s in (entry.get("s") or [])
+            if isinstance(s, str) and s.strip()
+        }
+        if (c_ids & allowed_ids) or (speaker_keys & effective_aliases):
+            candidate_scripts += 1
+
+
+    ambiguous = []
+    for alias in sorted(effective_aliases):
+        ids = sorted(name_to_ids.get(alias, set()))
+        if len(ids) > 1:
+            ambiguous.append({
+                "alias": alias,
+                "figure_ids": ids,
+                "selected": sorted(set(ids) & allowed_ids),
+            })
+    ambiguous.sort(key=lambda row: (-len(row["figure_ids"]), row["alias"]))
+
+    figure_owners: Dict[str, set] = defaultdict(set)
+    if isinstance(nice_servants, list):
+        for record in nice_servants:
+            if not isinstance(record, dict) or "id" not in record:
+                continue
+            owner = str(record["id"])
+            for fid, origin in fgo_quotes.servant_figure_ids(record).items():
+                if not fgo_quotes.is_story_origin(origin):
+                    figure_owners[str(fid)].add(owner)
+
+    seen_fids = set()
+    for ids in name_to_ids.values():
+        seen_fids |= ids
+    conflicts = []
+    for fid, owners in figure_owners.items():
+        if fid in allowed_ids or fid not in seen_fids or (owners & selected_ids):
+            continue
+        names = []
+        for pair in figure_index.get(fid, []) or []:
+            if isinstance(pair, (list, tuple)) and pair:
+                names.append(str(pair[0]))
+        matched = []
+        for name in names:
+            if _is_noise_figure_name(name):
+                continue
+            key = fgo_quotes.normalize_name(name, False)
+            if not key:
+                continue
+            if any(fgo_quotes.names_compatible(key, alias) for alias in effective_aliases):
+                matched.append(name)
+        if matched:
+            conflicts.append({
+                "figure_id": fid,
+                "owners": sorted(owners),
+                "names": matched[:4],
+            })
+    conflicts.sort(key=lambda row: row["figure_id"])
+
+    jp_only = []
+    if region != "JP":
+        region_rows = _servant_rows(cache_dir, region)
+        jp_rows = _servant_rows(cache_dir, "JP")
+        region_ids = {row["id"] for row in region_rows}
+        jp_by_id = {row["id"]: row for row in jp_rows}
+        for sid in sorted(selected_ids):
+            if sid not in region_ids and sid in jp_by_id:
+                jp_only.append({"id": sid, "name": jp_by_id[sid]["name"]})
+        if not region_rows:
+            warnings.append(f"No cached basic_servant.json for {region}.")
+        if not jp_rows:
+            warnings.append("No cached JP basic_servant.json for JP-only check.")
+
+    if not script_index:
+        warnings.append(f"No cached script_index.json for {region}.")
+    if not figure_index:
+        warnings.append(f"No cached figure_index.json for {region}.")
+
+    return {
+        "region": region,
+        "candidate_scripts": candidate_scripts,
+        "indexed_scripts": len(script_index),
+        "allowed_figure_ids": sorted(allowed_ids),
+        "ambiguous_aliases": ambiguous[:40],
+        "variant_conflicts": conflicts[:40],
+        "jp_only_servants": jp_only,
+        "warnings": warnings,
+    }
+
 
 
 def _parse_bool_qs(qs: Dict[str, List[str]], key: str, default: bool = False) -> bool:
@@ -754,6 +1034,48 @@ class Handler(BaseHTTPRequestHandler):
             offline = _effective_offline(bool(body.get("offline", False)))
             rows, msg = fgo_quotes.search_figure_records(region, q, cache_dir, offline=offline)
             self._send_json({"rows": rows, "message": msg})
+            return
+
+        if parsed.path == "/api/face-lookup":
+            region = str(body.get("region") or "NA").strip().upper()
+            if region not in fgo_quotes.REGIONS:
+                region = "NA"
+            names = _as_name_list(body.get("names"), 500)
+            ids = _as_id_list(body.get("ids"), 500)
+            wanted_names = {_norm_name(name) for name in names if name}
+            wanted_ids = set(ids)
+            rows = _servant_rows(_configured_cache_dir(), region)
+            matched = []
+            seen = set()
+            for row in rows:
+                if (
+                    row["id"] in wanted_ids
+                    or _norm_name(row["name"]) in wanted_names
+                    or _norm_name(row["name_en"]) in wanted_names
+                ) and row["id"] not in seen:
+                    seen.add(row["id"])
+                    matched.append(row)
+            self._send_json({"region": region, "rows": matched, "available": bool(rows)})
+            return
+
+        if parsed.path == "/api/preflight":
+            region = str(body.get("region") or "NA").strip().upper()
+            if region not in fgo_quotes.REGIONS:
+                region = "NA"
+            story_figures = str(body.get("story_figures") or "auto").strip().lower()
+            if story_figures not in ("auto", "all", "none"):
+                story_figures = "auto"
+            result = _build_preflight(
+                _configured_cache_dir(),
+                region,
+                _as_id_list(body.get("servant_ids"), 100),
+                _as_id_list(body.get("chara_ids"), 200),
+                _as_id_list(body.get("exclude_chara_ids"), 200),
+                _as_name_list(body.get("exclude_names"), 200),
+                _as_name_list(body.get("aliases"), 200),
+                story_figures,
+            )
+            self._send_json(result)
             return
 
         if parsed.path == "/api/profile/save":
