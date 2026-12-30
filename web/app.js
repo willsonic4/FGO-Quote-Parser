@@ -212,6 +212,7 @@ function updateWorkspaceBadge() {
 
 function applyOfflineUI() {
   const off = isOffline();
+  window.ResearchExtras?.updateCacheButton();
   const refEl = document.getElementById('refresh');
   const refWrap = document.getElementById('refresh-wrap');
   if (refEl) {
@@ -806,6 +807,7 @@ function startJobRequest() {
 
 function setRunButtonsBusy(running) {
   S.isRunning = !!running;
+  window.ResearchExtras?.updateCacheButton();
   S.lastProgressLabel = running ? 'Starting...' : 'Ready';
   ['btn-run', 'btn-batch-run', 'btn-tr-run', 'offline_mode', 'btn-profile-save', 'btn-profile-delete'].forEach(id => {
     const el = document.getElementById(id);
@@ -1853,6 +1855,7 @@ async function pollStatus() {
       : st.progress.stage;
 
     setRunButtonsBusy(st.running);
+    window.ResearchExtras?.cacheProgress(st);
     S.lastProgressLabel = label || 'Ready';
     updateHeaderPill();
     updateLogSummary();

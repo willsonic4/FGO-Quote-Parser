@@ -304,6 +304,67 @@ test('Profile Lore escapes official text and never copies hidden comments', asyn
   assert.equal(el('lore-drawer').open, false);
 });
 
+test('Research Pack invalidates stale preview, excludes settings and resets spoilers', async () => {
+  const { ctx, el, state } = browser();
+  state.viewerPath = 'demo.txt';
+  const archive = { available: true, schema_version: 1, manifest: { kind: 'story', txt_sha256: 'ok' },
+    story: [{ status: 'confirmed', attribution: 'talk' }], lore: [{ name: 'Demo' }] };
+  const research = ctx.ResearchExtras;
+  research.setArchive(archive, 'ok');
+  assert.equal(el('btn-research-pack').classList.contains('hidden'), false);
+  el('pack-mode').value = 'representative';
+  el('pack-budget').value = '24000';
+  el('pack-format').value = 'md';
+  el('pack-lore').checked = el('pack-spoilers').checked = true;
+  el('tr-llm-key').value = 'private';
+  let resolve, payload;
+  ctx.api = (url, body) => { payload = body; return new Promise(done => { resolve = done; }); };
+  const pending = research.openPack();
+  assert.equal(payload.path, 'demo.txt');
+  assert.equal(payload.spoilers, false);
+  assert.equal(payload.story, true);
+  assert.doesNotMatch(JSON.stringify(payload), /private/);
+  research.setArchive(archive, 'stale');
+  resolve({ counts: {}, preview: 'old' });
+  await pending;
+  assert.ok(el('btn-research-pack').classList.contains('hidden'));
+  assert.equal(el('pack-preview').textContent, '');
+  assert.equal(el('pack-download').disabled, true);
+});
+
+test('Cache All Audio requires verified Voices, online, idle and confirmation', async () => {
+  const { ctx, el, state } = browser();
+  const research = ctx.ResearchExtras;
+  state.viewerPath = 'voices.txt';
+  const archive = { available: true, schema_version: 1, manifest: { kind: 'story', txt_sha256: 'ok' }, voices: [{}] };
+  research.setArchive(archive, 'ok');
+  assert.ok(el('voice-cache-all').classList.contains('hidden'));
+  archive.manifest.kind = 'voices';
+  el('offline_mode').checked = true;
+  research.setArchive(archive, 'ok');
+  assert.ok(el('voice-cache-all').disabled);
+  el('offline_mode').checked = false;
+  ctx.setRunButtonsBusy(true);
+  assert.ok(el('voice-cache-all').disabled);
+  ctx.setRunButtonsBusy(false);
+  let calls = 0;
+  ctx.pollStatus = () => {};
+  ctx.api = async (url, body) => {
+    assert.equal(url, '/api/voices/cache-all');
+    assert.equal(body.path, 'voices.txt');
+    calls++;
+    return { job_id: 5 };
+  };
+  ctx.confirm = () => false;
+  await research.cacheAll();
+  assert.equal(calls, 0);
+  ctx.confirm = () => true;
+  await research.cacheAll();
+  assert.equal(calls, 1);
+  assert.ok(el('voice-cache-all').disabled);
+  assert.equal(state.startingJob, false);
+});
+
 test('Quit disconnects only the current server and unregisters page lifecycle callbacks', async () => {
   const { ctx } = browser();
   const removed = [];

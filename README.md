@@ -74,11 +74,34 @@ Viewing a line checks the local cache only. Playing an uncached clip online save
 
 **Profile Lore** appears when a verified companion contains cached profiles. It shows regional credits and official comments without contacting Atlas. Locked and JP comments start hidden each time the drawer opens. **Copy Profile Lore** includes only visible text. The app does not read your game account or infer which conditions you have completed.
 
+### Cache All Audio
+
+Open a verified **Voices** TXT while online. In Scene Mode select a voice, or click Play in Rich Reader, then choose **Cache All Audio** in the player. Confirm to download missing clips for **this file only**, including alternate takes, not just the filtered lines. Two workers share the existing regional cache. Check progress in the player and cached/skipped/failed counts in the log. **Cancel caching** keeps completed clips; run again to retry misses. Offline mode and other running jobs disable the button. Large files can use substantial bandwidth and storage.
+
+## Research Packs and Style Digest (v2.1)
+
+Open **Research Pack** on a verified story or voice file with usable evidence. The main story companion can include voice and profile records too. The builder uses the open companion, not Reader search results or other files. It runs locally without translation, network calls or an LLM. Preview and Download recheck the source; re-extract legacy or changed files first.
+
+- **Sources:** confirmed slot/talk story lines and My Room are the usual starting point. Offscreen, Battle and machine translations are separate choices. Review, promoted and name-only story rows are excluded. Bilingual versions keep their own origins. Translated-only files can still contribute source dialogue retained in the companion. Official Profile Lore is separate from speech; locked and JP comments require explicit reveal on each opening.
+- **Representative sample** rotates events, chapters, forms and categories, favors on-screen evidence, limits battle lines in mixed samples and removes near duplicates. **All matching** keeps archive order and repeats. Both skip whole lines that cannot fit. The default 24,000-character limit counts Unicode code points in cleaned dialogue joined by single LF characters. Increase the limit for a complete corpus. Lore and formatting are extra; preview reports their effect separately. Token counts are estimates (one per CJK character and roughly one per four other characters), not a model tokenizer.
+- **Style Digest** describes matching dialogue before sampling. Official localization, original JP and MT have separate length distributions, punctuation rates, address patterns and recurring phrases. Rates count lines containing a mark. Latin 2–5-word phrases and CJK 2–5-character sequences require at least two lines; these are surface patterns, not morphological analysis. Groups below 20 lines are flagged.
+
+### Export formats and SillyTavern
+
+Use **Copy Preview** or **Download**. Files are returned to the browser; exports never overwrite the source.
+
+- **AI Reference Markdown** includes provenance, optional profile sections, digest and labeled dialogue.
+- **SillyTavern Example Dialogue** goes in the character's examples field. Each `<START>` example contains `{{char}}:` speech and a provenance comment, never a made-up user turn. The optional `{Master}` → `{{user}}` substitution applies only to examples.
+- **SillyTavern Starter Lorebook** is World Info JSON. Enable Profile Lore to include visible comments; matching terms from the local glossary (Translate target language) are labeled separately. Review keys, custom terms and spoiler choices before importing or sharing.
+- **Structured JSONL** has one record per line; exclude `source: "lore"` for dialogue-only use. `translation_origin` follows the archive schema.
+- **Evidence Pack ZIP** previews Markdown and bundles all four files with a README and source manifest. No audio, credentials, filesystem locations or raw settings are bundled.
+
 ## Project Structure
 
 - `fgo_quotes.py` — Core v2 extraction, caching, glossary, and translation engine (also usable directly via CLI).
 - `fgo_quotes_web.py` — Lightweight local HTTP server (Python stdlib only).
 - `quote_archive.py` and `web/research_extras.js` — Evidence records, verification, Reader filters and Context Lens.
+- `research_export.py` — Local Style Digest, representative sampler and in-memory research exports (stdlib only).
 - `web/` — Browser UI (`index.html`, `style.css`, `app.js`), Scene Mode, cards and analytics (`reader_extras.js`), and Identity X-Ray and Compare (`pass2_extras.js`).
 - `profiles/` — Reusable character extraction profiles (`*.json`). (created locally, ignored by Git).
 - `RUN ME.bat` — One-click Windows launcher.

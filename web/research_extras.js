@@ -10,6 +10,11 @@
   let windowSize = 6;
   let contextRequest = 0;
   let excerpt = '';
+  let source = null;
+  let cacheJob = null;
+  let packRequest = 0;
+  let packTimer = null;
+  let previewOptions = null;
 
   async function loadArchive(path) {
     if (!/\.txt$/i.test(path)) return null;
@@ -19,6 +24,11 @@
   function setArchive(value, txtHash) {
     close();
     resetPlayer();
+    source = null;
+    if (byId('pack-drawer').open) byId('pack-drawer').close();
+    resetPreview();
+    byId('btn-research-pack').classList.add('hidden');
+    byId('voice-cache-all').classList.add('hidden');
     takes.clear();
     profiles = [];
     visibleLore = '';
@@ -29,6 +39,22 @@
     filterKey = 'all';
     renderPills();
     if (!txtHash || !value?.available || value.schema_version !== 1 || value.manifest?.txt_sha256 !== txtHash) return;
+    source = { path: S.viewerPath, txt_sha256: txtHash };
+    const methods = new Set((value.story || []).filter(r => r.status === 'confirmed').map(r => r.attribution));
+    const voices = value.voices || [];
+    const battle = r => ['battle', 'treasureDevice'].includes(r.voice_group);
+    const available = { story: methods.has('slot') || methods.has('talk'), offscreen: methods.has('offscreen'),
+      myroom: voices.some(r => !battle(r)), battle: voices.some(battle), lore: !!value.lore?.length };
+    for (const [key, enabled] of Object.entries(available)) {
+      const box = byId(`pack-${key}`);
+      box.disabled = !enabled;
+      box.checked = enabled && (key === 'story' || key === 'myroom' ||
+        (!available.story && !available.myroom && (key === 'battle' || (!available.battle && key === 'lore'))));
+    }
+    byId('pack-machine').checked = false;
+    byId('btn-research-pack').classList.toggle('hidden', !Object.values(available).some(Boolean));
+    byId('voice-cache-all').classList.toggle('hidden', value.manifest.kind !== 'voices' || !voices.length);
+    updateCacheButton();
     if (Array.isArray(value.lore)) profiles = value.lore.filter(row => row && typeof row === 'object');
     byId('btn-profile-lore').classList.toggle('hidden', !profiles.length);
     // The main story archive also carries voice evidence, but its indices belong to the voices TXT.
@@ -425,7 +451,139 @@
     resumeClip();
   }
 
+  function updateCacheButton() {
+    const button = byId('voice-cache-all');
+    button.disabled = isOffline() || !!S.isRunning;
+    button.title = isOffline() ? 'Disable Offline mode to download clips' : 'Cache missing clips from this file only';
+  }
+
+  async function cacheAll() {
+    if (!source || S.isRunning || isOffline() || byId('voice-cache-all').classList.contains('hidden')) return;
+    if (!confirm(`Download every missing voice clip in ${S.viewerName}, including alternative takes? This can use substantial disk space and bandwidth.`)) return;
+    startJobRequest();
+    try {
+      const result = await api('/api/voices/cache-all', source);
+      cacheJob = result.job_id;
+    } catch (error) {
+      setRunButtonsBusy(false);
+      toast(error.message);
+    } finally {
+      S.startingJob = false;
+      pollStatus();
+    }
+  }
+
+  function cacheProgress(state) {
+    const caching = state.running && state.job_type === 'voice_cache';
+    byId('voice-cache-cancel').classList.toggle('hidden', !caching);
+    byId('voice-cache-all').textContent = caching
+      ? `Caching ${state.progress.current}/${state.progress.total}` : 'Cache All Audio';
+    if (caching) cacheJob = state.job_id;
+    else if (cacheJob !== null && state.job_id >= cacheJob) {
+      if (state.job_id === cacheJob) toast(state.progress.stage);
+      cacheJob = null;
+      checkVoice();
+    }
+  }
+
+  function resetPreview() {
+    ++packRequest;
+    clearTimeout(packTimer);
+    previewOptions = null;
+    for (const id of ['preview', 'status', 'counts', 'digest']) byId(`pack-${id}`).textContent = '';
+    byId('pack-download').disabled = byId('pack-copy').disabled = true;
+  }
+
+  function schedulePreview(immediate = false) {
+    resetPreview();
+    const fmt = byId('pack-format').value;
+    const lore = byId('pack-lore').checked && fmt !== 'txt';
+    byId('pack-lore').disabled = !profiles.length || fmt === 'txt';
+    byId('pack-spoilers').disabled = !lore;
+    if (!lore) byId('pack-spoilers').checked = false;
+    byId('pack-master').disabled = !['txt', 'zip'].includes(fmt);
+    const opts = { ...source, format: fmt, mode: byId('pack-mode').value,
+      budget: Number(byId('pack-budget').value), target_lang: byId('tr-lang').value || 'en' };
+    for (const key of ['story', 'offscreen', 'myroom', 'battle', 'lore', 'spoilers', 'machine', 'master']) {
+      const input = byId(`pack-${key}`);
+      opts[key] = input.checked && !input.disabled;
+    }
+    if (!Number.isInteger(opts.budget) || opts.budget < 1 || opts.budget > 10000000) {
+      byId('pack-counts').textContent = 'Enter a whole character budget from 1 to 10,000,000.';
+      return;
+    }
+    byId('pack-counts').textContent = 'Building local preview…';
+    if (immediate) return previewPack(opts, packRequest);
+    packTimer = setTimeout(() => previewPack(opts, packRequest), 220);
+  }
+
+  async function previewPack(opts, request) {
+    try {
+      const result = await api('/api/research/preview', opts);
+      if (request !== packRequest) return;
+      previewOptions = opts;
+      const { dialogue, matching, lore } = result.counts;
+      byId('pack-counts').textContent = `${dialogue}/${matching} dialogue lines · ${lore} profile sections · ` +
+        `${result.characters}/${opts.budget} characters · ${result.estimated_tokens} estimated tokens\n` +
+        `Formatted preview: ${result.preview_characters} characters · ${result.preview_estimated_tokens} estimated tokens`;
+      byId('pack-digest').textContent = result.highlights;
+      byId('pack-preview').textContent = result.preview;
+      byId('pack-preview').scrollTop = 0;
+      const empty = opts.format === 'json' ? !result.counts.entries : (!dialogue && !lore);
+      byId('pack-status').textContent = empty ? 'No matches fit. Check sources and budget.' :
+        (opts.format === 'json' ? `${result.counts.entries} lore and glossary entries.` : '');
+      byId('pack-copy').disabled = !result.preview;
+      byId('pack-download').disabled = empty;
+    } catch (error) {
+      if (request === packRequest) byId('pack-counts').textContent = error.message;
+    }
+  }
+
+  function openPack() {
+    if (!source) return;
+    ReaderExtras.stopScene();
+    stopVoice();
+    checkVoice();
+    byId('pack-source').textContent = S.viewerName;
+    byId('pack-spoilers').checked = false;
+    byId('pack-drawer').showModal();
+    return schedulePreview(true);
+  }
+
+  async function downloadPack() {
+    const opts = previewOptions;
+    if (!opts) return;
+    byId('pack-download').disabled = true;
+    try {
+      const response = await fetch('/api/research/export', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts) });
+      if (!response.ok) throw new Error((await response.json()).error || 'Download failed.');
+      const blob = await response.blob();
+      if (opts !== previewOptions) return;
+      const link = document.createElement('a');
+      link.download = response.headers.get('Content-Disposition')?.match(/filename="([\w.-]+)"/)?.[1] || `research.${opts.format}`;
+      link.href = URL.createObjectURL(blob);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch (error) {
+      if (opts === previewOptions) byId('pack-status').textContent = error.message;
+    } finally {
+      if (opts === previewOptions) byId('pack-download').disabled = false;
+    }
+  }
+
   function init() {
+    byId('pack-options').oninput = () => schedulePreview();
+    byId('pack-drawer').onclose = resetPreview;
+    byId('pack-download').onclick = downloadPack;
+    byId('pack-copy').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(byId('pack-preview').textContent);
+        byId('pack-status').textContent = 'Preview copied.';
+      } catch (_) { byId('pack-status').textContent = 'Select the preview to copy manually.'; }
+    };
     byId('voice-take').onchange = event => chooseTake(Number(event.target.value));
     byId('voice-play').onclick = toggleVoice;
     byId('voice-replay').onclick = () => { stopVoice(); resumeClip(); };
@@ -440,6 +598,7 @@
     byId('context-drawer').addEventListener('cancel', close);
   }
   window.ResearchExtras = { init, loadArchive, setArchive, filterRecords, contextButton, setAttributionFilter,
+    openPack, cacheAll, cacheProgress, updateCacheButton,
     openLore, copyLore, playLine, stopVoice, resetPlayer, checkVoice,
     syncScene, openForLine, close, copyWithContext, get filterKey() { return filterKey; },
     changeWindow(delta) { windowSize = Math.max(0, Math.min(25, windowSize + delta)); return refresh(); } };

@@ -1,11 +1,13 @@
 """Offline regression tests. Use `python -m unittest discover -s tests`."""
 import hashlib
+import io
 import json
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ import requests
 import fgo_quotes as core
 import fgo_quotes_web as web
 import quote_archive as archive
+import research_export as research
 
 
 class ReleaseTests(unittest.TestCase):
@@ -398,6 +401,187 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(keep.exists() and face.exists())
             self.assertEqual(get(url).status_code, 404)
             session.assert_not_called()
+
+    def companion(self, kind='story', **kwargs):
+        data = archive.build(kind, 'demo', 'NA', False, False, **kwargs)
+        data['manifest']['txt_sha256'] = archive.fingerprint(self.out.read_bytes())
+        core._atomic_write_json(archive.companion(self.out), data)
+        return data
+
+    def wait_for_job(self):
+        deadline = time.monotonic() + 3
+        while web.STATE.snapshot()['running'] and time.monotonic() < deadline:
+            time.sleep(.01)
+        state = web.STATE.snapshot()
+        self.assertFalse(state['running'])
+        return state
+
+    def test_cache_all_offline_verified_voice_only_and_skips(self):
+        base = self.http()
+        url = base + 'voices/cache-all'
+        body = {'path': str(self.out)}
+        a, b, c = ['https://static.atlasacademy.io/NA/Audio/' + letter + '.mp3' for letter in 'abc']
+        takes = [{'audio_assets': [a, b, a, 'http://bad/unsafe.mp3']}, {'audio_assets': [b, c, None]}]
+        self.companion('voices', voices=takes)
+        with patch.object(web, '_fetch_voice') as fetch:
+            self.assertEqual(requests.post(url, json=body).status_code, 409)
+            web.save_settings(offline=False)
+            self.companion(voices=takes)
+            self.assertEqual(requests.post(url, json=body).status_code, 400)
+            fetch.assert_not_called()
+            self.companion('voices', voices=takes)
+            cached = web._resolve_voice_target(a, str(self.cache))
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            cached.write_bytes(b'cached')
+            fetch.side_effect = lambda link, dest, cancel: link == b
+            self.assertTrue(requests.post(url, json=body).json()['started'])
+            state = self.wait_for_job()
+            self.assertEqual(state['job_type'], 'voice_cache')
+            self.assertEqual(state['progress']['current'], 3)
+            self.assertEqual(state['progress']['total'], 3)
+            self.assertIn('1 cached, 1 skipped, 1 failed', state['logs'][-1])
+            self.assertCountEqual([call.args[0] for call in fetch.call_args_list], [b, c])
+
+    def test_cache_all_cancel_during_stream(self):
+        base = self.http()
+        web.save_settings(offline=False)
+        urls = [f'https://static.atlasacademy.io/JP/Audio/{i}.wav' for i in range(10)]
+        self.companion('voices', voices=[{'audio_assets': urls}])
+        started = threading.Event()
+
+        def chunks(size):
+            yield b'partial'
+            started.set()
+            web.STATE.cancel_event.wait(3)
+            yield b'end'
+
+        with patch.object(core, '_get_session') as session:
+            response = session.return_value.get.return_value.__enter__.return_value
+            response.status_code, response.is_redirect = 200, False
+            response.iter_content.side_effect = chunks
+            url = base + 'voices/cache-all'
+            body = {'path': str(self.out)}
+            self.assertTrue(requests.post(url, json=body).ok)
+            self.assertTrue(started.wait(2))
+            self.assertEqual(requests.post(url, json=body).status_code, 409)
+            self.assertEqual(requests.post(base + 'cache/clear-voices', json={}).status_code, 409)
+            self.assertTrue(requests.post(base + 'cancel', json={}).ok)
+            self.assertIn('Cancelled', self.wait_for_job()['progress']['stage'])
+            self.assertLessEqual(session.return_value.get.call_count, 2)
+            self.assertFalse(list(self.cache.rglob('*.tmp')) + list(self.cache.rglob('*.wav')))
+
+    def test_representative_budget_balance_and_near_duplicates(self):
+        line = 'A long journey begins here, right now!'
+        def story(text, chapter='One', method='slot'):
+            return dict(text=text, chapter=chapter, attribution=method, status='confirmed', region='NA')
+
+        data = self.companion(story=[story('From the shadows!', method='offscreen'),
+            story(line), story(line.upper()), story('A long journey begins here right now...'),
+            story('A long journey begins here right now too!'), story('A short reply.', 'Two', 'talk')])
+        opts = research.options(dict(budget=len(line), offscreen=True, format='jsonl'))
+        result = research.build(data, opts)
+        self.assertEqual(result['characters'], len(line))
+        self.assertEqual(json.loads(result['preview'])['text'], line)
+        self.assertEqual(research.build(data, dict(opts, budget=3))['counts']['dialogue'], 0)
+        opts['budget'] = 5000
+        result = research.build(data, opts)
+        self.assertEqual(result, research.build(data, opts))
+        self.assertEqual(result['counts']['dialogue'], 3)
+        self.assertEqual(result['characters'], len('\n'.join(json.loads(s)['text'] for s in result['preview'].splitlines())))
+        self.assertEqual(research.build(data, dict(opts, mode='all'))['counts']['dialogue'], 6)
+        data['voices'] = [dict(text=f'Attack {i}!', voice_group='battle', region='NA') for i in range(20)]
+        result = research.build(data, dict(opts, battle=True))
+        self.assertLess(result['counts']['battle'], result['counts']['story'])
+        self.assertEqual(research.build(data, dict(opts, battle=True, story=False, offscreen=False))['counts']['battle'], 20)
+
+    def test_digest_filters_origins_and_attribution(self):
+        rows = [dict(text='Not a quote', attribution=m, status=s, region='NA')
+                for m, s in [('talk', 'review'), ('promoted', 'confirmed'), ('name', 'confirmed'), ('offscreen', 'confirmed')]]
+        rows.extend(dict(text=t, region='NA', status='confirmed', attribution='talk')
+                    for t in ('Dear {Master}, will you wait?', 'Will you wait... Yes!'))
+        rows.extend(dict(text=mt, region='JP', status='confirmed', attribution='slot', translation_origin='machine',
+                         original_text=jp, other_lines=[{'text': jp, 'translation_origin': 'none'}])
+                    for jp, mt in [('おはようございます！', 'Good morning!'), ('おはよう？', 'Good day?')])
+        del rows[-1]['other_lines']  # translated-only TXT still has the original JP evidence
+        data = self.companion(story=rows)
+        opts = research.options(dict(format='txt'))
+        result = research.build(data, opts)
+        self.assertNotIn('Not a quote', result['preview'])
+        self.assertIn('{Master}', result['preview'])
+        self.assertNotIn('Good', result['preview'])
+        self.assertNotIn('machine', result['digest']['groups'])
+        groups = research.build(data, dict(opts, machine=True))['digest']['groups']
+        self.assertEqual(groups['machine']['count'], 2)
+        self.assertEqual(groups['none']['count'], 2)
+        self.assertIn(('おはよう', 2), groups['none']['cjk'])
+        self.assertIn(('will you wait', 2), groups['official']['phrases'])
+        self.assertTrue(groups['official']['small_sample'])
+        self.assertEqual(groups['official']['master'], [('Dear {Master}', 1)])
+        self.assertEqual(set(groups['official']['rates'].values()), {50.0})
+
+    def test_research_path_and_fingerprint_guards(self):
+        base = self.http()
+        self.companion('voices', voices=[{'text': 'Hello'}])
+        web.save_settings(offline=False)
+        for route in ('research/preview', 'research/export', 'voices/cache-all'):
+            for path in (core.PROFILES_DIR / 'test.txt', self.out.parent / '..' / 'test.txt',
+                         self.root / 'outside.txt', archive.companion(self.out)):
+                self.assertIn(requests.post(base + route, json={'path': str(path)}).status_code, (400, 403))
+            self.assertEqual(requests.post(base + route, json={'path': str(self.out), 'txt_sha256': 'old'}).status_code, 400)
+            self.out.write_bytes(b'edited')
+            self.assertEqual(requests.post(base + route, json={'path': str(self.out)}).status_code, 400)
+            self.out.write_bytes(b'old')
+        for bad in ({'format': '../secret'}, {'budget': True}, {'budget': -1}, {'spoilers': 'false'}):
+            self.assertEqual(requests.post(base + 'research/export', json=dict(bad, path=str(self.out))).status_code, 400)
+
+    def test_research_exports_spoilers_glossary_zip_and_preview(self):
+        self.out = self.out.rename(self.out.with_name('test #名前.txt'))
+        base = self.http() + 'research/'
+        lore = [{'name': 'Altria', 'region': 'NA', 'servant_id': '100100', 'comments': [
+            {'id': 1, 'condType': 'none', 'comment': 'Encyclopedia only.'},
+            {'condType': 'none', 'condMessage': 'quest', 'comment': 'Hidden quest'},
+            {'condType': 'bond', 'comment': 'Hidden bond'}]},
+            {'region': 'JP', 'name': 'Other', 'comments': [{'condType': 'none', 'comment': 'Hidden JP'}]}]
+        data = self.companion(lore=lore, story=[dict(status='confirmed', attribution='slot', region='NA',
+            text='Hello, {Master}! How is Mash?', speaker='Altria', api_key='private-value')])
+        data['manifest'].update(path=str(self.root), key='private-value')
+        core._atomic_write_json(archive.companion(self.out), data)
+        core.save_user_glossary({'*': {'セイバー': 'Altria', '無関係': 'Unrelated'}})
+        body = dict(path=str(self.out), lore=True, master=True, api_key='private-value')
+        files = {}
+        with patch.object(core, '_get_session', side_effect=AssertionError('unexpected network')):
+            for fmt in research.FORMATS:
+                req = dict(body, format=fmt)
+                preview = requests.post(base + 'preview', json=req).json()
+                result = requests.post(base + 'export', json=req)
+                self.assertEqual(result.status_code, 200, result.content[:200])
+                self.assertEqual(result.headers['Content-Disposition'], f'attachment; filename="test_research.{fmt}"')
+                files[fmt] = result.content
+                self.assertEqual(preview['preview'].encode(), files['md' if fmt == 'zip' else fmt])
+                self.assertEqual(preview['preview_characters'], len(preview['preview']))
+            revealed = requests.post(base + 'preview', json=dict(body, spoilers=True)).json()
+            self.assertEqual(revealed['counts']['lore'], 4)
+        self.assertIn(b'<START>\n{{char}}: Hello, {{user}}! How is Mash?', files['txt'])
+        self.assertNotIn(b'{{user}}:', files['txt'])
+        self.assertNotIn(b'Encyclopedia', files['txt'])
+        entries = json.loads(files['json'])['entries']
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries['0']['key'], ['Altria'])
+        self.assertIn('Official profile', entries['0']['comment'])
+        self.assertEqual(entries['1']['uid'], 1)
+        self.assertIn('glossary', entries['1']['comment'])
+        self.assertEqual([json.loads(s)['source'] for s in files['jsonl'].splitlines()], ['story', 'lore'])
+        with zipfile.ZipFile(io.BytesIO(files['zip'])) as pack:
+            self.assertEqual(len(pack.namelist()), 6)
+            self.assertIn('README.md', pack.namelist())
+            self.assertEqual(json.loads(pack.read('source_manifest.json'))['txt_sha256'], data['manifest']['txt_sha256'])
+            for name in pack.namelist():
+                self.assertEqual(name, Path(name).name)
+                text = pack.read(name).decode()
+                for forbidden in ('private-value', 'Hidden', 'Unrelated', self.root.name, 'api_key'):
+                    self.assertNotIn(forbidden, text)
+                if name not in ('README.md', 'source_manifest.json'):
+                    self.assertEqual(pack.read(name), files[Path(name).suffix[1:]])
 
     def test_tab_shutdown_waits_for_last_tab_reload_and_active_job(self):
         with web.ThreadingHTTPServer(('127.0.0.1', 0), web.Handler) as server:

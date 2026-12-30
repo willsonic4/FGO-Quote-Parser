@@ -17,6 +17,7 @@ import traceback
 import unicodedata
 import webbrowser
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +37,7 @@ def _log_startup_error():
 try:
     import fgo_quotes  # noqa: E402
     import quote_archive
+    import research_export
 except BaseException:
     if __name__ == "__main__":
         _log_startup_error()
@@ -520,9 +522,9 @@ def _clear_voice_cache(cache_dir):
     return count, size
 
 
-def _fetch_voice(url, dest):
+def _fetch_voice(url, dest, cancel=None):
     generation = _VOICE_GENERATION
-    if _effective_offline():
+    if _effective_offline() or (cancel and cancel.is_set()):
         return False
     with fgo_quotes._get_session().get(url, timeout=15, allow_redirects=False, stream=True) as response:
         if response.status_code != 200 or response.is_redirect:
@@ -532,13 +534,15 @@ def _fetch_voice(url, dest):
         try:
             with tmp:
                 for chunk in response.iter_content(65536):
+                    if cancel and cancel.is_set():
+                        return False
                     if tmp.tell() + len(chunk) > _VOICE_LIMIT:
                         return False
                     tmp.write(chunk)
                 if not tmp.tell():
                     return False
             with _VOICE_LOCK:
-                if generation != _VOICE_GENERATION or dest.resolve() != dest:
+                if generation != _VOICE_GENERATION or dest.resolve() != dest or (cancel and cancel.is_set()):
                     return False
                 os.replace(tmp.name, dest)
             return True
@@ -802,6 +806,89 @@ class JobState:
 
 
 STATE = JobState()
+
+
+def _research_source(body):
+    raw = body.get('path')
+    if not isinstance(raw, str) or not raw or Path(raw).suffix.lower() != '.txt':
+        raise ValueError('Choose a TXT file with a verified archive.')
+    path = Path(raw)
+    root = OUTPUT_DIR.resolve()
+    if ('..' in path.parts or ':' in path.name or not _is_within(path, root)):
+        raise PermissionError
+    target = _resolve_path(raw)
+    if not target or path.is_symlink() or target.suffix.lower() != '.txt':
+        raise PermissionError
+    sidecar = quote_archive.companion(target)
+    for file in (target, sidecar.resolve()):
+        if not _path_is_allowed(file) or not _is_within(file, root):
+            raise PermissionError
+    data = quote_archive.verified(target) if target.is_file() else None
+    if not data or body.get('txt_sha256', data['manifest']['txt_sha256']) != data['manifest']['txt_sha256']:
+        raise ValueError('Missing or outdated archive. Reopen the TXT or re-extract it.')
+    return target, data
+
+
+def _cache_voices(records, cancel):
+    counts = Counter()
+    stage = 'Failed'
+    try:
+        cache_dir = _configured_cache_dir()
+        targets = {}
+        for record in records:
+            if cancel.is_set():
+                break
+            urls = record.get('audio_assets')
+            if not isinstance(urls, list):
+                continue
+            for url in urls:
+                if not isinstance(url, str) or url in targets:
+                    continue
+                try:
+                    targets[url] = _resolve_voice_target(url, cache_dir)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+        total = len(targets)
+        STATE.set_progress(0, total, 'Caching voices')
+        queue = iter(targets.items())
+        lock = threading.Lock()
+
+        def worker():
+            while not cancel.is_set():
+                with lock:
+                    item = next(queue, None)
+                if item is None:
+                    return
+                url, dest = item
+                if _effective_offline():
+                    cancel.set()
+                    return
+                try:
+                    if dest.is_file() and dest.stat().st_size > 0:
+                        result = 'skipped'
+                    elif _fetch_voice(url, dest, cancel):
+                        result = 'cached'
+                    elif cancel.is_set():
+                        return
+                    else:
+                        result = 'failed'
+                except (OSError, ValueError, RuntimeError):
+                    result = 'failed'
+                with lock:
+                    counts[result] += 1
+                    STATE.set_progress(sum(counts.values()), total, 'Caching voices')
+
+        # Only two live workers; no backlog of futures to drain on Cancel.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            workers = [pool.submit(worker) for _ in range(2)]
+            for task in workers:
+                task.result()
+        stage = 'Cancelled' if cancel.is_set() else 'Finished'
+    finally:
+        summary = (f"{stage} voice cache: {counts['cached']} cached, "
+                   f"{counts['skipped']} skipped, {counts['failed']} failed")
+        STATE.append_log('[voices] ' + summary)
+        STATE.finish(summary)
 
 
 def _split_list(value: str) -> List[str]:
@@ -1250,12 +1337,64 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as err:  # noqa: BLE001
             self._try_send_json_error(f"{type(err).__name__}: {err}", status=500)
 
+    def _research_post(self, route, body):
+        target, data = _research_source(body)
+        if route == '/api/voices/cache-all':
+            if data['manifest']['kind'] != 'voices' or not data['voices']:
+                raise ValueError('Open a verified Voices TXT to cache audio.')
+            if _effective_offline(body.get('offline')):
+                self._send_json({'error': 'Disable Offline mode to cache audio.'}, status=409)
+                return
+            cancel = STATE.try_start('voice_cache')
+            if cancel is None:
+                self._send_json({'error': 'Another job is running.'}, status=409)
+                return
+            job_id = STATE.snapshot()['job_id']
+            try:
+                threading.Thread(target=_cache_voices, args=(data['voices'], cancel), daemon=True).start()
+            except RuntimeError:
+                STATE.finish('Failed to start voice cache.')
+                raise
+            self._send_json({'started': True, 'job_id': job_id})
+            return
+
+        opts = research_export.options(body)
+        fmt = opts['format']
+        download = route == '/api/research/export'
+        glossary = {}
+        if fmt == 'json' or (fmt == 'zip' and download):
+            lang = body.get('target_lang') or 'en'
+            if not isinstance(lang, str) or lang not in fgo_quotes.TARGET_LANGUAGES:
+                raise ValueError('Unknown glossary language.')
+            glossary = fgo_quotes.get_combined_glossary(_configured_cache_dir(), lang)
+        result = research_export.build(data, opts, glossary, download=download)
+        if not download:
+            self._send_json(result)
+            return
+        stem = re.sub('[^a-zA-Z0-9_-]+', '_', target.stem)[:72].strip('_-') or 'character'
+        self.send_response(200)
+        self.send_header('Content-Type', research_export.FORMATS[fmt] + ('' if fmt == 'zip' else '; charset=utf-8'))
+        self.send_header('Content-Disposition', f'attachment; filename="{stem}_research.{fmt}"')
+        self.send_header('Content-Length', str(len(result)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(result)
+
     def _handle_post(self):
         parsed = urlparse(self.path)
         try:
             body = self._read_json()
         except Exception as err:  # noqa: BLE001
             self._send_json({"error": f"Invalid JSON: {err}"}, status=400)
+            return
+
+        if parsed.path in ('/api/research/preview', '/api/research/export', '/api/voices/cache-all'):
+            try:
+                self._research_post(parsed.path, body)
+            except (PermissionError, OSError, RuntimeError):
+                self._send_json({'error': 'Expected a readable TXT and archive inside output.'}, status=403)
+            except ValueError as err:
+                self._send_json({'error': str(err)}, status=400)
             return
 
         if parsed.path == "/api/context":
@@ -1280,6 +1419,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == '/api/cache/clear-voices':
+            state = STATE.snapshot()
+            if state['running'] and state['job_type'] == 'voice_cache':
+                self._send_json({'error': 'Cancel voice caching before clearing audio.'}, status=409)
+                return
             cache_dir = _configured_cache_dir()
             count, size = _clear_voice_cache(cache_dir)
             STATE.append_log(f'[cache] Cleared {count} voice clip(s), {size / 1024:.1f} KB.')

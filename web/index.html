@@ -343,6 +343,7 @@
         </div>
         <button class="small ghost hidden" id="btn-quote-card" onclick="ReaderExtras.openQuoteCard()" title="Render the selected quote as a PNG card">🖼 Quote Card</button>
         <button class="small ghost hidden" id="btn-profile-lore" onclick="ResearchExtras.openLore()">Profile Lore</button>
+        <button class="small ghost hidden" id="btn-research-pack" onclick="ResearchExtras.openPack()">Research Pack</button>
         <button class="small primary" id="btn-viewer-translate" onclick="translateCurrentViewerFile()" title="Open this file in the Translate tab">🌐 Translate This File</button>
         <details class="export-menu" id="export-menu">
           <summary class="button-like small">Export ▾</summary>
@@ -413,6 +414,8 @@
               <select id="voice-take" class="small" aria-label="Performance take"></select>
               <b id="voice-clip"></b>
               <span class="hint" id="voice-status" role="status"></span>
+              <button class="small ghost hidden" id="voice-cache-all" onclick="ResearchExtras.cacheAll()">Cache All Audio</button>
+              <button class="small danger hidden" id="voice-cache-cancel" onclick="cancelJob()">Cancel caching</button>
             </div>
             <div class="voice-strip">
               <button class="small primary" id="voice-play" type="button">Play</button>
@@ -620,6 +623,44 @@
 </div>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<dialog id="pack-drawer" class="context-drawer" aria-labelledby="pack-title">
+  <div class="context-heading">
+    <div><span class="eyebrow" id="pack-source"></span><h2 id="pack-title">Research Pack</h2></div>
+    <button class="small ghost" onclick="this.closest('dialog').close()" autofocus>Close</button>
+  </div>
+  <div id="pack-options">
+    <div class="pack-grid">
+      <label class="check"><input type="checkbox" id="pack-story" checked /> Story on-screen · slot / talk</label>
+      <label class="check"><input type="checkbox" id="pack-offscreen" /> Story offscreen</label>
+      <label class="check"><input type="checkbox" id="pack-myroom" checked /> My Room / Bond</label>
+      <label class="check"><input type="checkbox" id="pack-battle" /> Battle</label>
+      <label class="check"><input type="checkbox" id="pack-lore" /> Official Profile Lore</label>
+      <label class="check"><input type="checkbox" id="pack-spoilers" /> Reveal locked and JP lore</label>
+      <label class="check"><input type="checkbox" id="pack-machine" /> Include machine-translated</label>
+      <label class="check"><input type="checkbox" id="pack-master" /> {Master} → {{user}} in examples</label>
+    </div>
+    <div class="pack-grid">
+      <label>Selection<select id="pack-mode"><option value="representative">Representative sample</option><option value="all">All matching</option></select></label>
+      <label>Dialogue character budget<input type="number" id="pack-budget" min="1" max="10000000" step="1" value="24000" required /></label>
+    </div>
+    <p class="hint">Both modes count whole quotes and line breaks, not lore or formatting. All matching preserves repeats and archive order.</p>
+    <label>Format<select id="pack-format">
+      <option value="md">AI Reference Markdown (.md)</option>
+      <option value="txt">SillyTavern Example Dialogue (.txt)</option>
+      <option value="json">SillyTavern Starter Lorebook (.json)</option>
+      <option value="jsonl">Structured JSONL (.jsonl)</option>
+      <option value="zip">Evidence Pack (.zip) · previews Markdown</option>
+    </select></label>
+  </div>
+  <div id="pack-counts" role="status"></div>
+  <details><summary>Style Digest · before sampling</summary><div id="pack-digest" class="hint"></div></details>
+  <pre id="pack-preview" tabindex="0" aria-label="Export preview"></pre>
+  <div class="context-controls">
+    <span id="pack-status" class="hint" role="status"></span>
+    <button id="pack-copy" class="small ghost" disabled>Copy Preview</button>
+    <button id="pack-download" class="small primary" disabled>Download</button>
+  </div>
+</dialog>
 <dialog id="lore-drawer" class="context-drawer" aria-labelledby="lore-title">
   <div class="context-heading">
     <div><span class="eyebrow">Official profile</span><h2 id="lore-title">Profile Lore</h2></div>

@@ -579,6 +579,17 @@ tbody tr:hover td { background: rgba(255, 255, 255, 0.025); }
 #voice-details { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .lore-toggle { margin: 16px 0; }
 #lore-content { overflow: auto; overscroll-behavior: contain; padding-right: 8px; }
+#pack-drawer { width: min(700px, 100vw); overflow-y: auto; gap: 12px; }
+#pack-drawer > * { flex-shrink: 0; }
+#pack-drawer summary { color: var(--gold); cursor: pointer; font-size: 13px; }
+#pack-drawer .context-controls { margin: 0; justify-content: flex-end; }
+.pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 4px 14px; }
+#pack-options select, #pack-budget { display: block; width: 100%; margin-top: 4px; }
+#pack-counts { font-size: 13px; line-height: 1.6; white-space: pre-line; }
+#pack-digest, #pack-preview { white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; line-height: 1.55; }
+#pack-digest { margin-top: 8px; max-height: 23vh; }
+#pack-preview { flex: 1 0 160px; margin: 0; padding: 12px; border-radius: 8px; background: var(--bg-soft); border: 1px solid var(--border); font-size: 12px; }
+#pack-status { margin-right: auto; }
 .lore-profile h3 { color: var(--gold); margin: 6px 0; }
 .lore-profile article { border-left: 2px solid var(--border-strong); margin: 14px 0; padding: 4px 12px; }
 .lore-profile p { white-space: pre-wrap; margin: 8px 0 0; font: 15px/1.65 var(--font-reader); }
