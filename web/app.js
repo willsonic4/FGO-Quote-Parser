@@ -64,6 +64,7 @@ const S = {
   viewerVisibleText: '',
   viewerPath: '',
   viewerName: '',
+  viewerRequest: 0,
   viewerMode: 'rich',
   viewerPageLimit: VIEWER_PAGE_SIZE,
   viewerFilterTimer: null,
@@ -940,8 +941,13 @@ function openLastTranslated() {
 
 async function loadViewerFile(path) {
   if (!path) return;
+  const request = ++S.viewerRequest;
   try {
-    const res = await api(`/api/file?path=${encodeURIComponent(path)}`);
+    const [res, archive] = await Promise.all([
+      api(`/api/file?path=${encodeURIComponent(path)}`),
+      window.ResearchExtras?.loadArchive(path),
+    ]);
+    if (request !== S.viewerRequest) return;
     S.viewerPath = res.path;
     S.viewerName = res.name || '';
     clearTimeout(S.viewerFilterTimer);
@@ -949,6 +955,7 @@ async function loadViewerFile(path) {
     const rawContent = res.content || '';
     S.viewerFullLines = rawContent === '' ? [] : rawContent.replace(/\r?\n$/, '').split('\n');
     S.viewerRecords = parseViewerRecords(S.viewerFullLines, S.viewerName);
+    window.ResearchExtras?.setArchive(archive, res.txt_sha256);
     S.viewerPageLimit = VIEWER_PAGE_SIZE;
     document.getElementById('viewer-meta').textContent = `${res.name} — ${res.line_count} lines (${(res.char_count / 1000).toFixed(1)}k chars)`;
     const sel = document.getElementById('viewer-select');
@@ -956,7 +963,7 @@ async function loadViewerFile(path) {
     renderViewer();
     window.ReaderExtras?.onFileChanged?.();
     window.Pass2Extras?.onPrimaryFileChanged?.();
-  } catch (err) { toast(err.message); }
+  } catch (err) { if (request === S.viewerRequest) toast(err.message); }
 }
 
 function onViewerFilterInput() {
@@ -1195,7 +1202,8 @@ function renderViewer() {
     return;
   }
 
-  S.filteredRecords = q ? S.viewerRecords.filter(row => row.line.toLowerCase().includes(q)) : S.viewerRecords;
+  const sourceRecords = q ? S.viewerRecords.filter(row => row.line.toLowerCase().includes(q)) : S.viewerRecords;
+  S.filteredRecords = window.ResearchExtras?.filterRecords(sourceRecords) ?? sourceRecords;
   if (isReport) {
     updateChapterDropdown([], true);
     const annotated = parseReportLines(S.viewerFullLines);
@@ -1238,7 +1246,7 @@ function renderViewer() {
     return;
   }
 
-  const lines = q ? S.filteredRecords.map(row => row.line) : S.viewerFullLines;
+  const lines = S.filteredRecords === S.viewerRecords ? S.viewerFullLines : S.filteredRecords.map(row => row.line);
   S.viewerFilteredLines = lines;
   S.viewerVisibleText = lines.join('\n');
   updateChapterDropdown(lines, S.viewerMode === 'compare');
@@ -1324,7 +1332,7 @@ function renderViewer() {
       const idPill = parsed.speakerId
         ? `<button type="button" class="speaker-id-pill${parsed.speakerId === 'offscreen' ? ' offscreen' : ''}" data-chara-id="${esc(parsed.speakerId)}" title="Character/Figure ID: ${esc(parsed.speakerId)} (click to copy)">[${esc(parsed.speakerId)}]</button>`
         : '';
-      return `<div class="rich-quote" data-line-index="${parsed.lineIndex}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(parsed.chapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}${parsed.voiceCategory ? `<span class="hint">${esc(parsed.voiceCategory)}</span>` : ''}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
+      return `<div class="rich-quote" data-line-index="${parsed.lineIndex}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(parsed.chapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}${parsed.voiceCategory ? `<span class="hint">${esc(parsed.voiceCategory)}</span>` : ''}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span>${window.ResearchExtras?.contextButton?.(parsed) || ''}</div>`;
     }
     return `<div class="rich-plain">${esc(line)}</div>`;
   });
@@ -1981,6 +1989,7 @@ async function init() {
   bindInteractiveListeners();
   window.ReaderExtras?.init?.();
   window.Pass2Extras?.init?.();
+  window.ResearchExtras?.init();
   updateCatchupUI();
   fillProfileList(data.profiles, '');
   fillOutputLists(data.output_files);

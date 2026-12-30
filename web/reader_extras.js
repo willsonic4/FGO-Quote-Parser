@@ -158,6 +158,7 @@
       textEl.textContent = entry.text || '';
       scheduleSceneAutoplay(entry);
     }
+    window.ResearchExtras?.syncScene(entry);
   }
 
 
@@ -166,7 +167,7 @@
     if (!box) return;
     const lines = S.viewerFilteredLines || [];
     const filter = (byId('viewer-filter')?.value || '').trim().toLowerCase();
-    const sig = `${S.viewerPath || ''}::${filter}::${lines.length}`;
+    const sig = `${S.viewerPath || ''}::${filter}::${lines.length}::${window.ResearchExtras?.filterKey}`;
     const entries = S.filteredRecords.filter(row => row.kind === 'quote' || row.kind === 'plain');
     if (sig !== scene.signature) {
       scene.signature = sig;
@@ -175,6 +176,7 @@
     scene.entries = entries;
     if (!entries.length) {
       stopScene();
+      window.ResearchExtras?.syncScene(null);
       const textEl = byId('scene-text');
       const speakerEl = byId('scene-speaker');
       const chapterEl = byId('scene-chapter');
@@ -866,7 +868,7 @@
         }
         return;
       }
-      if (S.activeTab !== 'viewer' || S.viewerMode !== 'scene') return;
+      if (S.activeTab !== 'viewer' || S.viewerMode !== 'scene' || byId('context-drawer')?.open) return;
       const tag = (ev.target?.tagName || '').toLowerCase();
       if (['input', 'textarea', 'select', 'button', 'a'].includes(tag) || ev.target?.isContentEditable) return;
       if (ev.altKey || ev.ctrlKey || ev.metaKey) return;

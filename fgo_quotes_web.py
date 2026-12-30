@@ -15,6 +15,7 @@ import traceback
 import unicodedata
 import webbrowser
 from collections import Counter, defaultdict
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +33,7 @@ def _log_startup_error():
 
 try:
     import fgo_quotes  # noqa: E402
+    import quote_archive
 except BaseException:
     if __name__ == "__main__":
         _log_startup_error()
@@ -48,6 +50,7 @@ STATIC_FILES = {
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/reader_extras.js": ("reader_extras.js", "application/javascript; charset=utf-8"),
     "/pass2_extras.js": ("pass2_extras.js", "application/javascript; charset=utf-8"),
+    "/research_extras.js": ("research_extras.js", "application/javascript; charset=utf-8"),
 }
 
 _SETTINGS_LOCK = threading.Lock()
@@ -59,7 +62,7 @@ _TRANSLATION_COUNT_CACHE: Dict[str, Tuple[int, int, int]] = {}
 def _resolve_path(value: str) -> Optional[Path]:
     try:
         return Path(value).expanduser().resolve()
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
@@ -569,6 +572,51 @@ def _collect_cache_stats(cache_dir: str) -> dict:
     }
 
 
+@lru_cache(maxsize=12)
+def _context_script(path: Path, mtime_ns: int, size: int):
+    """The stat signature invalidates entries on script refresh."""
+    boundaries = {}
+    dialogue = fgo_quotes.parse_script(path.read_text(encoding="utf-8"), boundaries=boundaries)
+    return dialogue, boundaries
+
+
+def _script_context(body: dict) -> dict:
+    region, sid = body.get("region"), body.get("script_id")
+    index, window = body.get("dialogue_index"), body.get("window", 6)
+    if region not in fgo_quotes.REGIONS:
+        raise ValueError("Invalid region.")
+    if not isinstance(sid, str) or len(sid) > 251 or not re.fullmatch(r"[A-Za-z0-9_]+", sid):
+        raise ValueError("Invalid script ID.")
+    if type(index) is not int or index < 0 or type(window) is not int or window < 0:
+        raise ValueError("Expected a non-negative dialogue index and window.")
+    window = min(window, 25)
+    root = Path(_configured_cache_dir()).resolve()
+    scripts = root / region / "Script"
+    # Atlas uses two- and four-character prefix directories. Never search
+    # arbitrary cache subtrees or pass a missing file through a downloader.
+    for folder in (scripts / sid[:2] / sid[:4], scripts / sid[:2], scripts):
+        candidate = folder / f"{sid}.txt"
+        path = candidate.resolve()
+        if not _is_within(path, root) or not _is_within(path, scripts) or path != candidate:
+            raise PermissionError("Unsafe cache path.")
+        if path.is_file():
+            stat = path.stat()
+            dialogue, markers = _context_script(path, stat.st_mtime_ns, stat.st_size)
+            break
+    else:
+        raise FileNotFoundError("Script not cached.")
+    if index >= len(dialogue):
+        raise ValueError("Dialogue index not found in cached script.")
+    start, stop = max(0, index - window), min(len(dialogue), index + window + 1)
+    entries = []
+    for row in dialogue[start:stop]:
+        entries.extend(markers.get(row.index, ()))
+        entries.append({"kind": "dialogue", "dialogue_index": row.index, "speaker": row.speaker,
+                        "text": row.text, "active": row.index == index})
+    entries.extend(markers.get(stop, ()))
+    return {"region": region, "script_id": sid, "dialogue_index": index, "window": window, "entries": entries}
+
+
 def list_output_files() -> list:
     if not OUTPUT_DIR.exists():
         return []
@@ -912,7 +960,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"profile": data, "resolved_servants": resolved})
             return
 
-        if parsed.path == "/api/file":
+        if parsed.path in ("/api/file", "/api/archive"):
             path_str = (qs.get("path") or [""])[0].strip()
             if not path_str:
                 self._send_json({"error": "No file path provided."}, status=400)
@@ -924,11 +972,24 @@ class Handler(BaseHTTPRequestHandler):
             if not _path_is_allowed(target):
                 self._send_json({"error": "File path is outside the allowed folders."}, status=403)
                 return
+            if parsed.path == "/api/archive":
+                if target.suffix.lower() != ".txt":
+                    self._send_json({"error": "Expected a TXT file."}, status=400)
+                    return
+                sidecar = quote_archive.companion(target).resolve()
+                if not _path_is_allowed(sidecar) or not all(
+                        _is_within(p, OUTPUT_DIR.resolve()) for p in (target, sidecar)):
+                    self._send_json({"error": "Expected a file inside output."}, status=403)
+                    return
+                data = quote_archive.verified(target) if target.is_file() else None
+                self._send_json({**data, "available": True} if data else {"available": False})
+                return
             if not target.exists() or not target.is_file():
                 self._send_json({"error": f"File does not exist yet: {path_str}"}, status=404)
                 return
             try:
-                text = target.read_text(encoding="utf-8", errors="replace")
+                content = target.read_bytes()
+                text = content.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             except OSError as err:
                 self._send_json({"error": str(err)}, status=500)
                 return
@@ -938,6 +999,7 @@ class Handler(BaseHTTPRequestHandler):
                 "name": target.name,
                 "line_count": len(lines),
                 "char_count": len(text),
+                "txt_sha256": quote_archive.fingerprint(content),
                 "content": text,
             })
             return
@@ -963,6 +1025,17 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
         except Exception as err:  # noqa: BLE001
             self._send_json({"error": f"Invalid JSON: {err}"}, status=400)
+            return
+
+        if parsed.path == "/api/context":
+            try:
+                self._send_json(_script_context(body))
+            except PermissionError:
+                self._send_json({"error": "Unsafe script cache path."}, status=403)
+            except (OSError, UnicodeError, RuntimeError):
+                self._send_json({"error": "Script not cached or unreadable."}, status=404)
+            except ValueError as err:
+                self._send_json({"error": str(err)}, status=400)
             return
 
         if parsed.path == "/api/settings":

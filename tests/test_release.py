@@ -1,4 +1,5 @@
 """Offline regression tests. Use `python -m unittest discover -s tests`."""
+import hashlib
 import json
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import requests
 
 import fgo_quotes as core
 import fgo_quotes_web as web
+import quote_archive as archive
 
 
 class ReleaseTests(unittest.TestCase):
@@ -98,6 +100,7 @@ class ReleaseTests(unittest.TestCase):
         core.cache_path_for_url(self.cache, self.urls['2']).unlink()
         result = core.run_extraction(config, on_log=lambda _: None)
         self.assertEqual(result['failed_scripts'], 1)
+        self.assertTrue(archive.verified(self.out)['manifest']['incomplete'])
         report = self.out.with_name('demo_report.txt')
         self.assertEqual(report.read_text(encoding='utf8').count(self.urls['2']), 1)
         saved = {p: p.read_bytes() for p in self.out.parent.iterdir()}
@@ -106,6 +109,127 @@ class ReleaseTests(unittest.TestCase):
             core.run_extraction(config, on_log=lambda _: None)
         for path, content in saved.items():
             self.assertEqual(path.read_bytes(), content)
+
+    def test_archive_preserves_txt_positions_performances_and_cached_lore(self):
+        text = self.scripts['1'] + '@Altria\nHello!\n@A:Unknown\nWait.\n[charaTalk off]\n@Altria\nBye.\n'
+        core._atomic_write_text(core.cache_path_for_url(self.cache, self.urls['1']), text)
+        clips = [core.STATIC_BASE + '/NA/Audio/' + name for name in ('b.mp3', 'a.mp3')]
+        voice = {'name': 'Greeting', 'subtitle': 'Hey!', 'audioAssets': clips,
+                 'delay': [0, 0.3], 'conds': [{'value': 2}], 'playConds': [{'value': 3}]}
+        profile = {'cv': 'Actor', 'illustrator': 'Artist', 'comments': [
+            {'id': 1, 'comment': 'Lore', 'condType': 'bond', 'condValues': [2], 'condMessage': 'Bond 2'}],
+            'voices': [{'type': 'home', 'voicePrefix': 0, 'voiceLines': [voice, dict(voice, audioAssets=clips[::-1])]}]}
+        core._atomic_write_json(self.exports / 'servant_100100_lore.json', dict(self.records[0], profile=profile))
+        cfg = core.ExtractionConfig(cache_dir=str(self.cache), out=str(self.out), offline=True, profile='demo',
+                                    servant_ids=['100100'], group_by_chapter=True, deduplicate=True,
+                                    voice_myroom=True, translate_api_key='do-not-export', write_rejected=True)
+        with patch.object(core, 'servant_linked_script_urls', return_value={}):
+            core.run_extraction(cfg, on_log=lambda _: None)
+        self.assertEqual(self.out.read_bytes(), b'## Script 1\n[Altria] Hello!\n[Altria] Bye.\n')
+        for path in self.out.parent.glob('*.txt'):
+            data = archive.verified(path)
+            self.assertIsNotNone(data, path)
+            self.assertEqual(data['manifest']['txt_sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertNotIn(str(self.root), str(data))
+            self.assertNotIn('do-not-export', str(data))
+        self.assertTrue(all(f['name'].endswith('.txt') for f in web.list_output_files()))
+        data = archive.verified(self.out)
+        self.assertEqual(data['schema_version'], 1)
+        self.assertEqual(data['manifest']['profile'], 'demo')
+        self.assertFalse(data['manifest']['incomplete'])
+        self.assertEqual([r['line_index'] for r in data['story']], [1, None, 2, None])
+        first, _, last, review = data['story']
+        self.assertEqual((first['record_id'], first['servant_id'], first['attribution']), ('NA:1:0', '100100', 'talk'))
+        self.assertEqual((last['dialogue_index'], last['attribution'], last['servant_id']), (3, 'offscreen', None))
+        self.assertEqual(review['status'], 'review')
+        self.assertEqual(archive.verified(self.out.with_name('demo_review.txt'))['story'], [dict(review, line_index=0)])
+        self.assertEqual(data['lore'][0]['comments'], profile['comments'])
+        voices = self.out.with_name('demo_voices.txt')
+        self.assertEqual(voices.read_bytes(), b'# Altria | class=saber | id=100100 | No. ?\n\n## home\n[Greeting] Hey!\n\n')
+        self.assertEqual([v['audio_assets'] for v in data['voices']], [clips, clips[::-1]])
+        self.assertEqual([v['line_index'] for v in archive.verified(voices)['voices']], [3, 3])
+        self.assertEqual(data['voices'][0]['play_conds'], voice['playConds'])
+        self.assertEqual(data['voices'][0]['delay'], voice['delay'])
+
+    def test_bilingual_archive_and_jp_catchup(self):
+        cache = str(self.cache)
+        jp_url = core.STATIC_BASE + '/JP/Script/03/0300.txt'
+        core._atomic_write_text(core.cache_path_for_url(self.cache, jp_url), '@Altria\n原文\n@Altria\n未訳\n')
+        core._atomic_write_json(self.cache / 'translations' / 'google_en.json', {'原文': 'Translated'})
+        cfg = core.ExtractionConfig(cache_dir=cache, out=str(self.out), offline=True, aliases=['Altria'],
+                                    include_jp_catchup=True, translate_bilingual=True, group_by_chapter=True)
+        with patch.object(core, 'script_urls_for_all_scripts', side_effect=[({self.urls['1']}, [], []), ({jp_url}, [], [])]):
+            core.run_extraction(cfg, on_log=lambda _: None)
+        data = archive.verified(self.out)
+        self.assertTrue(data['manifest']['jp_catchup'])
+        base, translated, missing = data['story']
+        self.assertEqual(base['attribution'], 'name')
+        self.assertEqual(translated['region'], 'JP')
+        self.assertEqual(translated['translation_origin'], 'machine')
+        self.assertEqual(missing['translation_origin'], 'none')
+        raw = self.out.with_name('demo_jp_raw.txt')
+        original = archive.verified(raw)['story'][0]
+        self.assertEqual(original['record_id'], translated['record_id'])
+        self.assertEqual(original['text'], translated['original_text'])
+        out = core.translate_quote_file(str(raw), cache_dir=cache, offline=True, bilingual=True, on_log=lambda _: None)
+        for txt in (self.out, Path(out['out'])):
+            lines = txt.read_text(encoding='utf8').splitlines()
+            row = archive.verified(txt)['story'][-2]
+            self.assertEqual(row['translation_origin'], 'machine')
+            self.assertEqual(lines[row['line_index']], '[Altria] Translated')
+            self.assertEqual(lines[row['other_lines'][0]['line_index']], '[Altria] 原文')
+
+    def test_archive_http_verification_and_legacy_fallback(self):
+        url = self.http() + 'archive'
+
+        def get(path):
+            return requests.get(url, params={'path': str(path)}, timeout=3)
+
+        self.assertEqual(get(self.out).json(), {'available': False})
+        self.assertEqual(get(core.PROFILES_DIR / 'not_output.txt').status_code, 403)
+        self.assertEqual(get(archive.companion(self.out)).status_code, 400)
+        cfg = core.ExtractionConfig(cache_dir=str(self.cache), out=str(self.out), offline=True, aliases=['Altria'])
+        core.run_extraction(cfg, on_log=lambda _: None)
+        self.assertEqual(get(self.out).json(), dict(archive.verified(self.out), available=True))
+        self.out.write_bytes(self.out.read_bytes().replace(b'\n', b'\r\n'))
+        self.assertEqual(get(self.out).json(), {'available': False})
+        out = core.translate_quote_file(str(self.out), cache_dir=str(self.cache), offline=True, on_log=lambda _: None)
+        self.assertFalse(archive.companion(out['out']).exists())
+        archive.companion(self.out).write_bytes(b'{')
+        self.assertEqual(get(self.out).json(), {'available': False})
+
+    def test_context_is_bounded_cache_only_and_preserves_choice_positions(self):
+        url = self.http() + 'context'
+        sid = '9403_test'
+        path = self.cache / 'NA' / 'Script' / '94' / '9403' / (sid + '.txt')
+        script = '@A\nOne\n？1：Yes\n？2：No\n？！\n[branch x]\n@B\nTwo\n[k]\n' + '@C\nNext\n' * 60
+        core._atomic_write_text(path, script)
+
+        def post(**fields):
+            body = {'region': 'NA', 'script_id': sid, 'dialogue_index': 1}
+            return requests.post(url, json={**body, **fields}, timeout=3)
+
+        with patch.object(core, '_get_session') as network, patch.object(core, 'load_one_script') as loader, \
+                patch.object(core, 'parse_script', wraps=core.parse_script) as parser:
+            result = post().json()
+            self.assertEqual(result['window'], 6)
+            rows = result['entries']
+            self.assertEqual([r['text'] for r in rows if r['kind'] == 'boundary'], ['？1：Yes', '？2：No', '？！', '[branch x]'])
+            self.assertEqual([r['text'] for r in rows if r.get('active')], ['Two'])
+            self.assertEqual(len(post(window=500, dialogue_index=30).json()['entries']), 51)
+            self.assertEqual(parser.call_count, 1)
+            core._atomic_write_text(path, '@A\nChanged\n')
+            self.assertEqual(post(dialogue_index=0).json()['entries'][0]['text'], 'Changed')
+            self.assertEqual(parser.call_count, 2)
+            for value in ('../1', '1.txt', 'a/b', 'a\\b', '1\n', '', '漢字', 1, None):
+                self.assertEqual(post(script_id=value).status_code, 400, value)
+            self.assertEqual(post(region='../NA').status_code, 400)
+            self.assertEqual(post(dialogue_index=-1).status_code, 400)
+            self.assertEqual(post(window=True).status_code, 400)
+            web.save_settings(offline=False)
+            self.assertEqual(post(script_id='missing').status_code, 404)
+            network.assert_not_called()
+            loader.assert_not_called()
 
     def test_forced_story_and_explicit_exclusion(self):
         config = core.ExtractionConfig(cache_dir=str(self.cache), out=str(self.out), offline=True,

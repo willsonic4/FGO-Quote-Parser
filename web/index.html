@@ -364,6 +364,13 @@
         <span>Click a quote to select it for <b>Quote Card</b>; click any <b>[Speaker]</b> pill to pre-fill a Glossary override.</span>
         <span class="hint" id="rich-page-info"></span>
       </div>
+      <div id="research-filters" class="research-filters hidden" role="group" aria-label="Attribution and translation filters">
+        <span class="hint">Evidence:</span>
+        <button class="small active" data-attribution="all" aria-pressed="true">All</button>
+        <button class="small" data-attribution="on-screen" aria-pressed="false">On-screen only</button>
+        <button class="small" data-attribution="offscreen" aria-pressed="false">Offscreen</button>
+        <button class="small" data-attribution="machine" aria-pressed="false">Machine-translated</button>
+      </div>
       <details class="analytics-drawer hidden" id="analytics-details">
         <summary>
           <span class="summary-title">Analytics</span>
@@ -402,6 +409,7 @@
           <div class="scene-nav">
             <button class="small ghost" id="scene-prev" onclick="ReaderExtras.stepScene(-1)">← Prev</button>
             <button class="small primary" id="scene-next" onclick="ReaderExtras.stepScene(1)">Next →</button>
+            <button class="small ghost hidden" id="scene-context" type="button">Context</button>
           </div>
           <div class="scene-toggles">
             <button class="small ghost toggle-btn" id="scene-typewriter" onclick="ReaderExtras.toggleTypewriter()" aria-pressed="false">Typewriter</button>
@@ -589,8 +597,24 @@
 </div>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<dialog id="context-drawer" class="context-drawer" aria-labelledby="context-title">
+  <div class="context-heading">
+    <div><span class="eyebrow">Attribution Inspector</span><h2 id="context-title">Context Lens</h2></div>
+    <button class="small ghost" type="button" onclick="ResearchExtras.close()" autofocus>Close</button>
+  </div>
+  <div id="context-attribution" class="context-attribution"></div>
+  <div id="context-status" class="hint" role="status"></div>
+  <div id="context-entries" class="context-entries" tabindex="0"></div>
+  <div class="context-controls">
+    <button id="context-less" class="small ghost" onclick="ResearchExtras.changeWindow(-5)">−5</button>
+    <span id="context-size" class="hint"></span>
+    <button id="context-more" class="small ghost" onclick="ResearchExtras.changeWindow(5)">+5</button>
+    <button id="context-copy" class="small primary" onclick="ResearchExtras.copyWithContext()">Copy with Context</button>
+  </div>
+</dialog>
 <script src="/reader_extras.js"></script>
 <script src="/pass2_extras.js"></script>
+<script src="/research_extras.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

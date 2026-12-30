@@ -58,10 +58,19 @@ python fgo_quotes_web.py
    - Browse and search auto-generated Servant and cross-region Figure ID translations.
    - Add custom overrides (e.g., `アルトリア` → `Artoria`) scoped to a single target language or all languages (`*`). Custom rules are saved to `glossary.json`.
 
+## Companion archives and Context Lens (v2.1)
+
+New extractions keep the v2.0 TXT format. Each `name.txt` has a `name.archive.json` companion. Keep them together when moving files. The Reader verifies the TXT bytes against `manifest.txt_sha256`; older files and edited files still open normally, without evidence controls. Re-extract to rebuild a companion. Translating a matching pair produces a new pair.
+
+In **Rich Reader** or **Scene Mode**, use the evidence pills alongside text search. **On-screen only** selects explicit slot or active talking figure matches. **Offscreen** selects offscreen attributions, not promoted or name-only matches. **Context** opens the Attribution Inspector and the cached source dialogue. Adjust the window from 0 to 25 turns on either side. Markers show choices and branches in script order, not a reconstruction of a single route. Context never downloads a missing script.
+
+Schema 1 has a `manifest`, `story`, `voices`, and `lore`. Story IDs are `region:script_id:dialogue_index` (source positions can shift if the game script changes). Indices are zero-based. `line_index` is the rendered TXT position, or null for omitted rows. Bilingual records link earlier versions via `other_lines`. The primary archive includes review records and voice metadata; review positions are in the review companion, and voice positions refer to the voices TXT. Multiple performances can share one subtitle line. Reports and rejected lists have manifest-only companions. `none` denotes original Japanese, `official` a regional localization, and `machine` a translated body. Offline translation misses retain their source origin.
+
 ## Project Structure
 
 - `fgo_quotes.py` — Core v2 extraction, caching, glossary, and translation engine (also usable directly via CLI).
 - `fgo_quotes_web.py` — Lightweight local HTTP server (Python stdlib only).
+- `quote_archive.py` and `web/research_extras.js` — Evidence records, verification, Reader filters and Context Lens.
 - `web/` — Browser UI (`index.html`, `style.css`, `app.js`), Scene Mode, cards and analytics (`reader_extras.js`), and Identity X-Ray and Compare (`pass2_extras.js`).
 - `profiles/` — Reusable character extraction profiles (`*.json`). (created locally, ignored by Git).
 - `RUN ME.bat` — One-click Windows launcher.
