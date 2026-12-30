@@ -602,6 +602,7 @@ function fillOutputLists(files) {
   trSel.innerHTML = opts || '<option value="">(no files in output/ yet)</option>';
   vwSel.innerHTML = '<option value="">Select a file...</option>' + opts;
   document.getElementById('translate-empty')?.classList.toggle('hidden', S.outputFiles.length > 0);
+  window.Pass2Extras?.onOutputFilesChanged?.();
   if (S.outputFiles.some(f => f.path === trCur)) trSel.value = trCur;
   if (S.outputFiles.some(f => f.path === vwCur)) vwSel.value = vwCur;
 }
@@ -924,6 +925,8 @@ async function loadViewerFile(path) {
     const sel = document.getElementById('viewer-select');
     if ([...sel.options].some(o => o.value === res.path)) sel.value = res.path;
     renderViewer();
+    window.ReaderExtras?.onFileChanged?.();
+    window.Pass2Extras?.onPrimaryFileChanged?.();
   } catch (err) { toast(err.message); }
 }
 
@@ -936,9 +939,10 @@ function onViewerFilterInput() {
 }
 
 function setViewerMode(mode) {
-  S.viewerMode = mode === 'raw' ? 'raw' : 'rich';
-  document.getElementById('btn-mode-rich')?.classList.toggle('active', S.viewerMode === 'rich');
-  document.getElementById('btn-mode-raw')?.classList.toggle('active', S.viewerMode === 'raw');
+  S.viewerMode = mode === 'raw' ? 'raw' : (mode === 'scene' ? 'scene' : (mode === 'compare' ? 'compare' : 'rich'));
+  ['rich', 'raw', 'scene', 'compare'].forEach(m => {
+    document.getElementById('btn-mode-' + m)?.classList.toggle('active', S.viewerMode === m);
+  });
   renderViewer();
 }
 
@@ -985,6 +989,11 @@ function jumpToViewerChapter(idxStr) {
   if (idxStr === '') return;
   const idx = Number(idxStr);
   if (!Number.isFinite(idx) || idx < 0) return;
+  if (S.viewerMode === 'scene') {
+    window.ReaderExtras?.jumpToChapterLine?.(idx);
+    return;
+  }
+  if (S.viewerMode === 'compare') return;
   if (idx >= S.viewerPageLimit) {
     S.viewerPageLimit = idx + VIEWER_PAGE_SIZE;
     renderViewer();
@@ -1104,6 +1113,10 @@ function renderViewer() {
   const repBox = document.getElementById('report-viewer');
   const repBar = document.getElementById('report-bar');
   const viewerEmpty = document.getElementById('viewer-empty');
+  const sceneBox = document.getElementById('scene-viewer');
+  const compareBox = document.getElementById('compare-viewer');
+  const quoteCardBtn = document.getElementById('btn-quote-card');
+  const analyticsBox = document.getElementById('analytics-details');
 
   if (viewerEmpty) viewerEmpty.classList.toggle('hidden', !!S.viewerName);
   if (!S.viewerName) {
@@ -1115,6 +1128,11 @@ function renderViewer() {
     modeToggle.classList.add('hidden');
     repBar.classList.add('hidden');
     repBox.classList.add('hidden');
+    sceneBox?.classList.add('hidden');
+    compareBox?.classList.add('hidden');
+    quoteCardBtn?.classList.add('hidden');
+    analyticsBox?.classList.add('hidden');
+    window.ReaderExtras?.stopScene?.();
     return;
   }
 
@@ -1132,6 +1150,11 @@ function renderViewer() {
     modeToggle.classList.add('hidden');
     repBar.classList.remove('hidden');
     repBox.classList.remove('hidden');
+    sceneBox?.classList.add('hidden');
+    compareBox?.classList.add('hidden');
+    quoteCardBtn?.classList.add('hidden');
+    analyticsBox?.classList.add('hidden');
+    window.ReaderExtras?.stopScene?.();
 
     const forceSet = getForceIdSet();
     const excludeSet = getExcludeIdSet();
@@ -1164,10 +1187,42 @@ function renderViewer() {
   repBar.classList.add('hidden');
   repBox.classList.add('hidden');
   modeToggle.classList.remove('hidden');
+  analyticsBox?.classList.remove('hidden');
+
+  if (S.viewerMode === 'scene') {
+    preBox.classList.add('hidden');
+    rawLoadMore.classList.add('hidden');
+    rawLoadMore.innerHTML = '';
+    richBox.classList.add('hidden');
+    richHint.classList.add('hidden');
+    compareBox?.classList.add('hidden');
+    sceneBox?.classList.remove('hidden');
+    quoteCardBtn?.classList.remove('hidden');
+    window.ReaderExtras?.renderScene?.();
+    return;
+  }
+
+  if (S.viewerMode === 'compare') {
+    preBox.classList.add('hidden');
+    rawLoadMore.classList.add('hidden');
+    rawLoadMore.innerHTML = '';
+    richBox.classList.add('hidden');
+    richHint.classList.add('hidden');
+    sceneBox?.classList.add('hidden');
+    quoteCardBtn?.classList.add('hidden');
+    window.ReaderExtras?.stopScene?.();
+    compareBox?.classList.remove('hidden');
+    window.Pass2Extras?.renderCompare?.();
+    return;
+  }
 
   if (S.viewerMode === 'raw') {
     richBox.classList.add('hidden');
     richHint.classList.add('hidden');
+    sceneBox?.classList.add('hidden');
+    compareBox?.classList.add('hidden');
+    quoteCardBtn?.classList.add('hidden');
+    window.ReaderExtras?.stopScene?.();
     preBox.classList.remove('hidden');
     const shownCount = Math.min(lines.length, S.viewerPageLimit);
     preBox.textContent = lines.slice(0, shownCount).join('\n');
@@ -1179,6 +1234,10 @@ function renderViewer() {
   preBox.classList.add('hidden');
   rawLoadMore.classList.add('hidden');
   rawLoadMore.innerHTML = '';
+  sceneBox?.classList.add('hidden');
+  compareBox?.classList.add('hidden');
+  quoteCardBtn?.classList.remove('hidden');
+  window.ReaderExtras?.stopScene?.();
   richBox.classList.remove('hidden');
   richHint.classList.remove('hidden');
 
@@ -1190,11 +1249,13 @@ function renderViewer() {
 
   const shownCount = Math.min(lines.length, S.viewerPageLimit);
   const slice = lines.slice(0, shownCount);
+  let currentChapter = '';
   const parts = slice.map((line, idx) => {
     const t = line.trim();
     if (!t) return '<div class="rich-blank"></div>';
     if (t.startsWith('## ')) {
-      return `<div class="rich-chapter" id="rich-chapter-${idx}">${esc(t.slice(3).trim())}</div>`;
+      currentChapter = t.slice(3).trim();
+      return `<div class="rich-chapter" id="rich-chapter-${idx}">${esc(currentChapter)}</div>`;
     }
     if (t.startsWith('#')) {
       return `<div class="rich-comment">${esc(t)}</div>`;
@@ -1204,7 +1265,7 @@ function renderViewer() {
       const idPill = parsed.speakerId
         ? `<button type="button" class="speaker-id-pill${parsed.speakerId === 'offscreen' ? ' offscreen' : ''}" data-chara-id="${esc(parsed.speakerId)}" title="Character/Figure ID: ${esc(parsed.speakerId)} (click to copy)">[${esc(parsed.speakerId)}]</button>`
         : '';
-      return `<div class="rich-quote"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
+      return `<div class="rich-quote" data-line-index="${idx}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(currentChapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
     }
     return `<div class="rich-plain">${esc(line)}</div>`;
   });
@@ -1858,6 +1919,8 @@ async function init() {
   onEngineChange();
 
   bindInteractiveListeners();
+  window.ReaderExtras?.init?.();
+  window.Pass2Extras?.init?.();
   updateCatchupUI();
   fillProfileList(data.profiles, '');
   fillOutputLists(data.output_files);

@@ -160,6 +160,23 @@
         </div>
 
 
+        <details class="panel preflight-panel" id="preflight-panel">
+          <summary class="preflight-summary">
+            <span>
+              <span class="eyebrow">Preflight</span>
+              <span class="summary-title">Identity X-Ray</span>
+            </span>
+            <span class="summary-badge hidden" id="preflight-badge"></span>
+          </summary>
+          <div class="preflight-body">
+            <div class="row">
+              <button class="small primary" id="btn-preflight" onclick="Pass2Extras.runPreflight()">Run Identity X-Ray</button>
+              <span class="hint">Local cache only — no network calls, works offline.</span>
+            </div>
+            <div id="preflight-results" class="preflight-results hidden"></div>
+          </div>
+        </details>
+
         <div class="panel">
           <div class="panel-head">
             <div>
@@ -320,7 +337,10 @@
         <div class="seg-toggle hidden" id="viewer-mode-toggle">
           <button class="small active" id="btn-mode-rich" onclick="setViewerMode('rich')">Rich Reader</button>
           <button class="small" id="btn-mode-raw" onclick="setViewerMode('raw')">Raw Text</button>
+          <button class="small" id="btn-mode-scene" onclick="setViewerMode('scene')">Scene Mode</button>
+          <button class="small" id="btn-mode-compare" onclick="setViewerMode('compare')">Compare</button>
         </div>
+        <button class="small ghost hidden" id="btn-quote-card" onclick="ReaderExtras.openQuoteCard()" title="Render the selected quote as a PNG card">🖼 Quote Card</button>
         <button class="small primary" id="btn-viewer-translate" onclick="translateCurrentViewerFile()" title="Open this file in the Translate tab">🌐 Translate This File</button>
         <details class="export-menu" id="export-menu">
           <summary class="button-like small">Export ▾</summary>
@@ -340,9 +360,16 @@
         <button class="small primary" onclick="switchTab('extract', document.querySelector('[data-tab=extract]'))">Go to Extract →</button>
       </div>
       <div id="rich-hint-bar" class="rich-hint-bar hidden">
-        <span>Tip: Click any <b>[Speaker]</b> pill to jump to <b>Glossary</b> and pre-fill a custom translation override.</span>
+        <span>Click a quote to select it for <b>Quote Card</b>; click any <b>[Speaker]</b> pill to pre-fill a Glossary override.</span>
         <span class="hint" id="rich-page-info"></span>
       </div>
+      <details class="analytics-drawer hidden" id="analytics-details">
+        <summary>
+          <span class="summary-title">Analytics</span>
+          <span class="hint" id="analytics-summary">Open for file insights</span>
+        </summary>
+        <div class="analytics-body" id="analytics-body"></div>
+      </details>
       <div id="viewer-empty" class="empty-state">
         <div class="empty-mark">読</div>
         <div>
@@ -354,6 +381,56 @@
       <div class="rich-load-more hidden" id="raw-load-more"></div>
       <div class="rich-viewer hidden" id="rich-viewer"></div>
       <div class="report-viewer hidden" id="report-viewer"></div>
+      <div id="scene-viewer" class="scene-viewer hidden">
+        <div class="vn-stage">
+          <div class="vn-backdrop" aria-hidden="true"></div>
+          <div class="vn-topline">
+            <span class="chapter-pill" id="scene-chapter">Story</span>
+            <span class="vn-counter" id="scene-counter">0 / 0</span>
+          </div>
+          <div class="vn-portrait-wrap">
+            <img id="scene-portrait-img" class="vn-portrait hidden" alt="" />
+            <div id="scene-monogram" class="vn-monogram" aria-hidden="true">?</div>
+          </div>
+          <div class="vn-dialogue">
+            <div class="vn-nameplate"><span id="scene-speaker">Narration</span><span id="scene-voice-tag" class="vn-voice-tag hidden"></span></div>
+            <div class="vn-text" id="scene-text"></div>
+          </div>
+        </div>
+        <div class="scene-controls">
+          <div class="scene-nav">
+            <button class="small ghost" id="scene-prev" onclick="ReaderExtras.stepScene(-1)">← Prev</button>
+            <button class="small primary" id="scene-next" onclick="ReaderExtras.stepScene(1)">Next →</button>
+          </div>
+          <div class="scene-toggles">
+            <button class="small ghost toggle-btn" id="scene-typewriter" onclick="ReaderExtras.toggleTypewriter()" aria-pressed="false">Typewriter</button>
+            <button class="small ghost toggle-btn" id="scene-autoplay" onclick="ReaderExtras.toggleAutoplay()" aria-pressed="false">Auto-play</button>
+          </div>
+        </div>
+        <div class="hint scene-hint">Use ← / → or Space to step. Click Quote Card to render the current line as a PNG.</div>
+      </div>
+      <div id="compare-viewer" class="compare-viewer hidden">
+        <div class="compare-toolbar">
+          <label class="field">Compare with
+            <select id="compare-file" onchange="Pass2Extras.onCompareFileChange(this.value)"></select>
+          </label>
+          <label class="field">Speaker filter
+            <select id="compare-speaker" onchange="Pass2Extras.onCompareSpeakerChange(this.value)"></select>
+          </label>
+          <label class="check inline-check compare-diff-check">
+            <input type="checkbox" id="compare-diff-only" onchange="Pass2Extras.onCompareDiffChange(this.checked)" /> Only diffs / untranslated
+          </label>
+          <button class="small ghost" onclick="Pass2Extras.reloadCompare()">Refresh</button>
+        </div>
+        <div class="compare-headers">
+          <div id="compare-left-meta">Primary file</div>
+          <div id="compare-right-meta">Secondary file</div>
+        </div>
+        <div class="compare-scroll" id="compare-scroll">
+          <div id="compare-list" class="compare-list"></div>
+          <div id="compare-load-more" class="rich-load-more hidden"></div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -476,7 +553,42 @@
   </div>
 </div>
 
+<!-- Quote Card Studio Modal -->
+<div id="quote-card-modal" class="modal-backdrop hidden" onclick="if(event.target===this) ReaderExtras.closeQuoteCard()">
+  <div class="modal quote-card-modal" role="dialog" aria-modal="true" aria-labelledby="quote-card-title">
+    <div class="modal-header">
+      <div>
+        <span class="eyebrow">Canvas studio</span>
+        <h3 id="quote-card-title">Quote Card</h3>
+      </div>
+      <button class="small ghost" id="quote-card-close" onclick="ReaderExtras.closeQuoteCard()">Close</button>
+    </div>
+    <div class="quote-card-layout">
+      <div class="quote-card-preview">
+        <canvas id="quote-card-canvas" width="1080" height="1350"></canvas>
+      </div>
+      <div class="quote-card-side">
+        <label class="field">Card Theme
+          <select id="quote-card-theme" onchange="ReaderExtras.renderQuoteCard()">
+            <option value="chaldea">Chaldea Gold</option>
+            <option value="moonlit">Moonlit Blue</option>
+            <option value="grail">Crimson Grail</option>
+          </select>
+        </label>
+        <div class="hint" id="quote-card-source"></div>
+        <div class="row">
+          <button class="primary" id="btn-card-download" onclick="ReaderExtras.downloadQuoteCard()">Download PNG</button>
+          <button class="ghost" id="btn-card-copy" onclick="ReaderExtras.copyQuoteCard()">Copy Image</button>
+        </div>
+        <div class="hint">Rendered locally with canvas; portraits use the cached <code>/api/face</code> proxy.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<script src="/reader_extras.js"></script>
+<script src="/pass2_extras.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
