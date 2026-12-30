@@ -313,6 +313,115 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.out.read_text(), 'old')
         self.assertTrue(list((self.cache / 'translations').glob('*.json')))
 
+    def test_voice_allowlist_offline_and_redirects(self):
+        base = self.http() + 'voice'
+        url = core.STATIC_BASE + '/NA/Audio/ChrVoice_100100/0_H080.mp3'
+
+        def get(asset, **params):
+            return requests.get(base, params={'url': asset, **params}, timeout=3)
+
+        with patch.object(core, '_get_session') as session:
+            for bad in (url.replace('https:', 'http:'), url.replace('.io/', '.io.invalid/'),
+                        url.replace('.io/', '.io:443/'), url.replace('static.', 'user@static.'),
+                        url.replace('NA/', 'XX/'), url.replace('/Audio/', '/Script/'),
+                        url.replace('0_H', '../0_H'), url.replace('0_H', '%2e%2e/0_H'),
+                        url.replace('0_H', 'path\\0_H'), url + '?a=1', url + '#', url + '#x',
+                        url + '.txt', url + '\n', url + ';.mp3'):
+                self.assertEqual(get(bad).status_code, 400, bad)
+            for ext in ['mp3', 'ogg', 'wav']:
+                self.assertEqual(get(url[:-3] + ext, offline=0).status_code, 404)
+            self.assertEqual(get(url, check=1).json(), {'offline': True, 'cached': False})
+            web.save_settings(offline=False)
+            self.assertEqual(get(url, offline=1).status_code, 404)
+            self.assertFalse(get(url, check=1).json()['cached'])
+            session.assert_not_called()
+            response = session.return_value.get.return_value.__enter__.return_value
+            response.status_code = 302
+            self.assertEqual(get(url).status_code, 404)
+            self.assertFalse(session.return_value.get.call_args.kwargs['allow_redirects'])
+            response.iter_content.assert_not_called()
+            response.status_code = 200
+            response.is_redirect = False
+            response.iter_content.return_value = [b'1234', b'5678']
+            with patch.object(web, '_VOICE_LIMIT', 6):
+                self.assertEqual(get(url).status_code, 404)
+            self.assertFalse(list((self.cache / 'NA' / 'Voices').iterdir()))
+
+    def test_voice_ranges_cache_stats_and_selective_clear(self):
+        base = self.http()
+        url = core.STATIC_BASE + '/NA/Audio/ChrVoice_1/hello.ogg'
+        assets = [url, url.replace('_1/', '_2/'), url.replace('/NA/', '/JP/').replace('.ogg', '.wav')]
+        face = self.cache / 'NA' / 'Faces' / 'test.png'
+        face.parent.mkdir(parents=True)
+        face.write_bytes(b'face')
+        before = requests.get(base + 'cache/stats', timeout=3).json()
+
+        def get(asset, byte_range=None):
+            headers = {'Range': byte_range} if byte_range else {}
+            return requests.get(base + 'voice', params={'url': asset}, headers=headers, timeout=3)
+
+        with patch.object(core, '_get_session') as session:
+            web.save_settings(offline=False)
+            response = session.return_value.get.return_value.__enter__.return_value
+            response.status_code, response.is_redirect = 200, False
+            response.iter_content.return_value = [b'01234', b'56789']
+            for asset in assets:
+                self.assertEqual(get(asset, 'bytes=0-1').content, b'01')
+            self.assertEqual(session.return_value.get.call_count, 3)
+            web.save_settings(offline=True)
+            session.reset_mock()
+            full = get(url)
+            self.assertEqual(full.status_code, 200)
+            self.assertEqual(full.content, b'0123456789')
+            self.assertEqual(full.headers['Content-Type'], 'audio/ogg')
+            self.assertEqual(full.headers['Accept-Ranges'], 'bytes')
+            for header, bounds, payload in [('bytes=2-4', '2-4', b'234'), ('bytes=7-', '7-9', b'789'),
+                                             ('bytes=-2', '8-9', b'89'), ('bytes=5-99', '5-9', b'56789')]:
+                partial = get(url, header)
+                self.assertEqual(partial.status_code, 206)
+                self.assertEqual(partial.headers['Content-Range'], f'bytes {bounds}/10')
+                self.assertEqual(int(partial.headers['Content-Length']), len(payload))
+                self.assertEqual(partial.content, payload)
+            for header in ('bytes=10-', 'bytes=-0', 'bytes=5-3', 'bytes=1-3,5-6', 'bytes=-'):
+                failed = get(url, header)
+                self.assertEqual(failed.status_code, 416)
+                self.assertEqual(failed.headers['Content-Range'], 'bytes */10')
+            stats = requests.get(base + 'cache/stats', timeout=3).json()
+            self.assertEqual(stats['regions']['NA']['voices_count'], 2)
+            self.assertEqual(stats['regions']['JP']['voices_bytes'], 10)
+            self.assertEqual(stats['total_bytes'], before['total_bytes'] + 30)
+            keep = self.cache / 'JP' / 'Voices' / 'keep.json'
+            keep.write_bytes(b'{}')
+            result = requests.post(base + 'cache/clear-voices', json={'cache_dir': str(self.root)}, timeout=3).json()
+            self.assertEqual((result['cleared_files'], result['cleared_bytes']), (3, 30))
+            self.assertEqual(result['stats']['regions'], before['regions'])
+            self.assertTrue(keep.exists() and face.exists())
+            self.assertEqual(get(url).status_code, 404)
+            session.assert_not_called()
+
+    def test_tab_shutdown_waits_for_last_tab_reload_and_active_job(self):
+        with web.ThreadingHTTPServer(('127.0.0.1', 0), web.Handler) as server:
+            tabs = server.tabs = web.BrowserTabs(server, grace=0.05)
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            try:
+                tabs.connect()
+                tabs.connect()
+                tabs.disconnect()
+                self.assertFalse(tabs.stopped.wait(0.1))
+                tabs.disconnect()
+                tabs.connect()  # Page reload before the grace period expires.
+                self.assertFalse(tabs.stopped.wait(0.1))
+                web.STATE.try_start('extract')
+                tabs.disconnect()
+                self.assertFalse(tabs.stopped.wait(0.15))
+                web.STATE.finish('Done')
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+            finally:
+                tabs.stopped.set()
+                server.shutdown()
+
     def test_windowless_main(self):
         with patch.object(sys, 'stdout', None), patch.object(sys, 'stderr', None), \
                 patch.object(web, 'ThreadingHTTPServer') as server, patch.object(threading, 'Timer'):

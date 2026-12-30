@@ -2,6 +2,9 @@
   'use strict';
   const byId = id => document.getElementById(id);
   const byLine = new Map();
+  const takes = new Map();
+  let profiles = [];
+  let visibleLore = '';
   let filterKey = 'all';
   let active = null;
   let windowSize = 6;
@@ -15,11 +18,32 @@
   }
   function setArchive(value, txtHash) {
     close();
+    resetPlayer();
+    takes.clear();
+    profiles = [];
+    visibleLore = '';
+    if (byId('lore-drawer').open) byId('lore-drawer').close();
+    byId('lore-content').innerHTML = '';
+    byId('btn-profile-lore').classList.add('hidden');
     byLine.clear();
     filterKey = 'all';
     renderPills();
-    if (!txtHash || !value?.available || value.schema_version !== 1 || value.manifest?.kind !== 'story' ||
-        value.manifest?.txt_sha256 !== txtHash || !Array.isArray(value.story)) return;
+    if (!txtHash || !value?.available || value.schema_version !== 1 || value.manifest?.txt_sha256 !== txtHash) return;
+    if (Array.isArray(value.lore)) profiles = value.lore.filter(row => row && typeof row === 'object');
+    byId('btn-profile-lore').classList.toggle('hidden', !profiles.length);
+    // The main story archive also carries voice evidence, but its indices belong to the voices TXT.
+    if (value.manifest.kind === 'voices' && Array.isArray(value.voices)) {
+      for (const take of value.voices) {
+        const versions = Array.isArray(take?.other_lines) ? take.other_lines : [];
+        for (const version of [...versions, take]) {
+          const index = version?.line_index;
+          if (!Number.isInteger(index) || S.viewerRecords[index]?.kind !== 'quote') continue;
+          if (!takes.has(index)) takes.set(index, []);
+          takes.get(index).push(take);
+        }
+      }
+    }
+    if (value.manifest.kind !== 'story' || !Array.isArray(value.story)) return;
     for (const record of value.story) {
       if (!record?.script_id || !Number.isInteger(record.dialogue_index)) continue;
       const versions = Array.isArray(record.other_lines) ? record.other_lines : [];
@@ -57,10 +81,15 @@
     });
   }
   function contextButton(parsed) {
+    if (takes.has(parsed.lineIndex)) {
+      return `<button type="button" class="small ghost context-action" onclick="ResearchExtras.playLine(${parsed.lineIndex}, this)">Play</button>`;
+    }
     if (!byLine.has(parsed.lineIndex)) return '';
     return `<button type="button" class="small ghost context-action" onclick="ResearchExtras.openForLine(${parsed.lineIndex})">Context</button>`;
   }
   function syncScene(parsed) {
+    resetPlayer();
+    if (takes.has(parsed?.lineIndex)) showVoice(parsed.lineIndex);
     const button = byId('scene-context');
     button.classList.toggle('hidden', !byLine.has(parsed?.lineIndex));
     button.onclick = parsed ? () => openForLine(parsed.lineIndex) : null;
@@ -140,7 +169,270 @@
       byId('context-status').textContent = 'Clipboard unavailable. Select the dialogue and copy it manually.';
     }
   }
+  // Atlas uses different condition shapes for subtitle unlocks, play rules and profile comments.
+  function conditionLabel(condition) {
+    const { condType, value, condValue, condValues, targetId, condMessage } = condition || {};
+    const n = value ?? condValue ?? condValues?.[0];
+    let label;
+    switch (condType) {
+      case 'none': label = 'Unlocked'; break;
+      case 'birthDay': case 'birthday': label = 'Birthday'; break;
+      case 'friendship': case 'svtFriendship': case 'bond': label = `Bond level ${n ?? '?'}`; break;
+      case 'limitCount': case 'limitCountCommon': case 'svtLimit': case 'ascension': label = `Ascension ${n ?? '?'}`; break;
+      case 'questClear': label = `Clear quest ${targetId || n || '?'}`; break;
+      case 'svtGet': label = `Obtain Servant ${targetId || n || '?'}`; break;
+      default: {
+        // Do not include hidden comment text in an unknown condition badge.
+        const { comment, ...raw } = condition || {};
+        label = JSON.stringify(typeof condition === 'object' ? raw : condition);
+      }
+    }
+    if (targetId && ['svtFriendship', 'svtLimit'].includes(condType)) label += ` · Servant ${targetId}`;
+    return condMessage ? `${label} · ${condMessage}` : label;
+  }
+
+  function renderLore() {
+    const reveal = byId('lore-spoilers').checked;
+    const lines = [];
+    byId('lore-status').textContent = '';
+    byId('lore-content').innerHTML = profiles.map(profile => {
+      const title = `${profile.name || 'Servant'} · ${profile.region}`;
+      const credits = `Voice: ${profile.cv || 'Unknown'} · Illustrator: ${profile.illustrator || 'Unknown'}`;
+      lines.push(title, credits);
+      const comments = Array.isArray(profile.comments) ? profile.comments : [];
+      const body = comments.filter(Boolean).map(row => {
+        if (!reveal && (profile.region === 'JP' || row.condType !== 'none' || row.condMessage)) {
+          const lock = profile.region === 'JP' ? 'JP' : 'Locked';
+          return `<article class="hint"><span class="lore-badge">${lock}</span> Hidden · reveal spoilers to read</article>`;
+        }
+        const badge = conditionLabel(row);
+        lines.push(`[${badge}]`, row.comment || '');
+        return `<article><span class="lore-badge">${esc(badge)}</span><p>${esc(row.comment)}</p></article>`;
+      }).join('');
+      lines.push('');
+      return `<section class="lore-profile"><h3>${esc(title)}</h3><div class="hint">${esc(credits)}</div>${body || '<p>No cached comments.</p>'}</section>`;
+    }).join('');
+    visibleLore = lines.join('\n').trim();
+  }
+
+  function openLore() {
+    if (!profiles.length) return;
+    ReaderExtras.stopScene();
+    stopVoice();
+    checkVoice();
+    byId('lore-spoilers').checked = false;
+    renderLore();
+    byId('lore-content').scrollTop = 0;
+    byId('lore-drawer').showModal();
+  }
+
+  async function copyLore() {
+    try {
+      await navigator.clipboard.writeText(visibleLore);
+      byId('lore-status').textContent = 'Visible profile lore copied.';
+    } catch (_) { byId('lore-status').textContent = 'Clipboard unavailable. Select text to copy.'; }
+  }
+
+  // One movable control strip and one live HTMLAudioElement. Each clip has its
+  // own element so queued media events from a previous take cannot advance it.
+  let lineTakes = [];
+  let take = null;
+  let clips = [];
+  let clip = 0;
+  let audio = null;
+  let playing = false;
+  let delayTimer = null;
+  let delayLeft = 0;
+  let delayStart = 0;
+  let checkId = 0;
+
+  function voiceUrl() {
+    return `/api/voice?url=${encodeURIComponent(clips[clip])}&offline=${isOffline() ? 1 : 0}`;
+  }
+
+  async function checkVoice() {
+    const id = ++checkId;
+    if (!clips.length) return;
+    const status = byId('voice-status');
+    status.textContent = 'Checking cache…';
+    try {
+      const info = await api(voiceUrl() + '&check=1');
+      if (id !== checkId) return;
+      status.textContent = info.cached ? (info.offline ? 'Cached · offline' : 'Cached')
+        : (info.offline ? 'Offline · clip not cached' : 'Not cached · downloads on play');
+    } catch (_) {
+      if (id === checkId) status.textContent = 'Cache status unavailable';
+    }
+  }
+
+  function clock(seconds) {
+    return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+  }
+
+  function updateTime() {
+    const duration = Number.isFinite(audio?.duration) ? audio.duration : 0;
+    const position = audio?.currentTime || 0;
+    const seek = byId('voice-seek');
+    seek.disabled = !duration;
+    seek.max = duration;
+    seek.value = position;
+    byId('voice-clock').textContent = `${clock(position)} / ${clock(duration)}`;
+  }
+
+  function setPlaying(on) {
+    playing = on;
+    byId('voice-play').textContent = on ? 'Pause' : 'Play';
+  }
+
+  function releaseClip() {
+    ++checkId;
+    clearTimeout(delayTimer);
+    delayTimer = null;
+    delayLeft = 0;
+    if (audio) {
+      const old = audio;
+      audio = null;
+      old.onended = old.onerror = old.ontimeupdate = old.onloadedmetadata = old.onplaying = null;
+      old.pause();
+      old.removeAttribute('src');
+      old.load();
+    }
+    setPlaying(false);
+    updateTime();
+  }
+
+  function stopVoice() {
+    if (!take) return;
+    releaseClip();
+    selectClip(0);
+    if (clips.length) byId('voice-status').textContent = 'Stopped';
+  }
+
+  function resetPlayer() {
+    if (!take) return;
+    releaseClip();
+    lineTakes = [];
+    take = null;
+    clips = [];
+    const player = byId('voice-player');
+    player.classList.add('hidden');
+    byId('scene-voice-slot').appendChild(player);
+  }
+
+  function selectClip(index) {
+    clip = index;
+    byId('voice-clip').textContent = clips.length ? `Clip ${clip + 1} / ${clips.length}` : 'No audio';
+    const seconds = Number(take.delay?.[clip]);
+    delayLeft = Number.isFinite(seconds) ? Math.min(60000, Math.max(0, seconds * 1000)) : 0;
+  }
+
+  function resumeClip() {
+    if (!clips.length) return;
+    ReaderExtras.stopScene();
+    setPlaying(true);
+    if (delayLeft > 0) {
+      delayStart = performance.now();
+      delayTimer = setTimeout(() => {
+        delayTimer = null;
+        delayLeft = 0;
+        resumeClip();
+      }, delayLeft);
+      return;
+    }
+    ++checkId;
+    const media = audio || new Audio();
+    const fail = () => {
+      if (media !== audio) return;
+      releaseClip();
+      byId('voice-status').textContent = isOffline() ? 'Offline · clip missing or unreadable' : 'Clip unavailable · press Play to retry';
+    };
+    if (!audio) {
+      audio = media;
+      byId('voice-status').textContent = 'Loading clip…';
+      media.onerror = fail;
+      media.ontimeupdate = media.onloadedmetadata = updateTime;
+      media.onplaying = () => {
+        if (audio === media) byId('voice-status').textContent = isOffline() ? 'Cached · offline' : 'Cached';
+      };
+      media.onended = () => {
+        if (audio !== media || !playing) return;
+        const next = clip + 1;
+        releaseClip();
+        if (next < clips.length) {
+          selectClip(next);
+          checkVoice();
+          resumeClip();
+        } else {
+          selectClip(0);
+          checkVoice();
+        }
+      };
+      media.src = voiceUrl();
+      media.volume = Number(byId('voice-volume').value);
+      media.playbackRate = Number(byId('voice-speed').value);
+    }
+    media.play().catch(error => {
+      if (error.name !== 'AbortError') fail();
+    });
+  }
+
+  function toggleVoice() {
+    if (!playing) return resumeClip();
+    if (delayTimer !== null) {
+      clearTimeout(delayTimer);
+      delayTimer = null;
+      delayLeft = Math.max(0, delayLeft - (performance.now() - delayStart));
+    }
+    setPlaying(false);
+    audio?.pause();
+  }
+
+  function chooseTake(index) {
+    releaseClip();
+    take = lineTakes[index];
+    clips = Array.isArray(take.audio_assets) ? take.audio_assets : [];
+    selectClip(0);
+    const rules = items => Array.isArray(items) && items.length ? items.map(conditionLabel).join(' · ') : 'None listed';
+    byId('voice-details').textContent = [
+      `Form: ${take.form_label || 'Not specified'} · Group: ${take.voice_group || 'Unknown'}`,
+      `Original: ${take.original_text || take.subtitle || 'Not provided'}`,
+      `Unlock: ${rules(take.conds)}`, `Playback: ${rules(take.play_conds)}`,
+    ].join('\n');
+    byId('voice-play').disabled = byId('voice-replay').disabled = !clips.length;
+    byId('voice-status').textContent = clips.length ? '' : 'No official assets listed';
+    checkVoice();
+  }
+
+  function showVoice(index) {
+    lineTakes = takes.get(index);
+    const selector = byId('voice-take');
+    selector.innerHTML = lineTakes.map((_, i) => `<option value="${i}">Take ${i + 1}</option>`).join('');
+    selector.classList.toggle('hidden', lineTakes.length < 2);
+    const row = S.viewerRecords[index];
+    byId('voice-title').textContent = row.voiceCategory || row.speaker || 'Official voice';
+    byId('voice-player').classList.remove('hidden');
+    chooseTake(0);
+  }
+
+  function playLine(index, button) {
+    if (!takes.has(index)) return;
+    const quote = button.closest('.rich-quote');
+    if (quote.nextElementSibling === byId('voice-player')) return toggleVoice();
+    resetPlayer();
+    quote.after(byId('voice-player'));
+    showVoice(index);
+    byId('voice-player').scrollIntoView?.({ block: 'nearest' });
+    resumeClip();
+  }
+
   function init() {
+    byId('voice-take').onchange = event => chooseTake(Number(event.target.value));
+    byId('voice-play').onclick = toggleVoice;
+    byId('voice-replay').onclick = () => { stopVoice(); resumeClip(); };
+    byId('voice-volume').oninput = event => { if (audio) audio.volume = Number(event.target.value); };
+    byId('voice-speed').onchange = event => { if (audio) audio.playbackRate = Number(event.target.value); };
+    byId('voice-seek').oninput = event => { if (audio) audio.currentTime = Number(event.target.value); };
+    byId('lore-spoilers').onchange = renderLore;
     byId('research-filters')?.addEventListener('click', event => {
       const button = event.target.closest('button[data-attribution]');
       if (button) setAttributionFilter(button.dataset.attribution);
@@ -148,6 +440,7 @@
     byId('context-drawer').addEventListener('cancel', close);
   }
   window.ResearchExtras = { init, loadArchive, setArchive, filterRecords, contextButton, setAttributionFilter,
+    openLore, copyLore, playLine, stopVoice, resetPlayer, checkVoice,
     syncScene, openForLine, close, copyWithContext, get filterKey() { return filterKey; },
     changeWindow(delta) { windowSize = Math.max(0, Math.min(25, windowSize + delta)); return refresh(); } };
 })();

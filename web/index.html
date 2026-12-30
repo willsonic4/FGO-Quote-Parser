@@ -342,6 +342,7 @@
           <button class="small" id="btn-mode-compare" onclick="setViewerMode('compare')">Compare</button>
         </div>
         <button class="small ghost hidden" id="btn-quote-card" onclick="ReaderExtras.openQuoteCard()" title="Render the selected quote as a PNG card">🖼 Quote Card</button>
+        <button class="small ghost hidden" id="btn-profile-lore" onclick="ResearchExtras.openLore()">Profile Lore</button>
         <button class="small primary" id="btn-viewer-translate" onclick="translateCurrentViewerFile()" title="Open this file in the Translate tab">🌐 Translate This File</button>
         <details class="export-menu" id="export-menu">
           <summary class="button-like small">Export ▾</summary>
@@ -404,6 +405,27 @@
             <div class="vn-nameplate"><span id="scene-speaker">Narration</span><span id="scene-voice-tag" class="vn-voice-tag hidden"></span></div>
             <div class="vn-text" id="scene-text"></div>
           </div>
+        </div>
+        <div id="scene-voice-slot">
+          <section id="voice-player" class="voice-player hidden" aria-label="Official voice player">
+            <div class="voice-strip">
+              <span id="voice-title" class="eyebrow"></span>
+              <select id="voice-take" class="small" aria-label="Performance take"></select>
+              <b id="voice-clip"></b>
+              <span class="hint" id="voice-status" role="status"></span>
+            </div>
+            <div class="voice-strip">
+              <button class="small primary" id="voice-play" type="button">Play</button>
+              <button class="small ghost" id="voice-replay" type="button">Replay</button>
+              <input id="voice-seek" aria-label="Seek in current clip" type="range" min="0" max="0" step="0.01" value="0" disabled />
+              <span class="hint" id="voice-clock"></span>
+              <select id="voice-speed" aria-label="Playback speed">
+                <option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option>
+              </select>
+              <label class="hint">Volume <input type="range" id="voice-volume" min="0" max="1" value="1" step="0.01" /></label>
+            </div>
+            <details><summary>Voice Details</summary><div id="voice-details"></div></details>
+          </section>
         </div>
         <div class="scene-controls">
           <div class="scene-nav">
@@ -554,6 +576,7 @@
     </div>
     <div class="modal-footer">
       <button class="danger" id="btn-clear-tr-cache" onclick="clearTranslationCache()">Clear Translation Cache</button>
+      <button class="danger" id="btn-clear-voices" onclick="clearVoiceCache()" disabled>Clear Voice Cache</button>
       <div class="modal-footer-right">
         <button class="ghost" onclick="refreshCacheStats()">Refresh</button>
         <button class="primary" onclick="closeCacheModal()">Done</button>
@@ -597,6 +620,18 @@
 </div>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<dialog id="lore-drawer" class="context-drawer" aria-labelledby="lore-title">
+  <div class="context-heading">
+    <div><span class="eyebrow">Official profile</span><h2 id="lore-title">Profile Lore</h2></div>
+    <button class="small ghost" type="button" onclick="this.closest('dialog').close()" autofocus>Close</button>
+  </div>
+  <label class="check lore-toggle"><input type="checkbox" id="lore-spoilers" /> Reveal locked and JP sections</label>
+  <div id="lore-content" tabindex="0"></div>
+  <div class="context-controls">
+    <span id="lore-status" class="hint" role="status"></span>
+    <button class="small primary" onclick="ResearchExtras.copyLore()">Copy Profile Lore</button>
+  </div>
+</dialog>
 <dialog id="context-drawer" class="context-drawer" aria-labelledby="context-title">
   <div class="context-heading">
     <div><span class="eyebrow">Attribution Inspector</span><h2 id="context-title">Context Lens</h2></div>

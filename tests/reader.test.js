@@ -15,6 +15,7 @@ function browser() {
         value: '', checked: false, innerHTML: '', style: {}, options: [],
         setAttribute: noop, removeAttribute: noop, focus: noop, getContext: () => null,
         querySelector: () => null, showModal() { this.open = true; }, close() { this.open = false; },
+        appendChild: noop, addEventListener: noop,
         classList: {
           add: key => classes.add(key), remove: key => classes.delete(key),
           contains: key => classes.has(key), toggle: (key, on) => on ? classes.add(key) : classes.delete(key),
@@ -35,6 +36,7 @@ function browser() {
     vm.runInContext(source.replace(/^init\(\);$/m, ''), ctx, { filename: name });
   }
   const state = vm.runInContext('S', ctx);
+  ctx.ResearchExtras.init();
   function view(name, lines, filter, mode = 'rich') {
     state.viewerName = state.viewerPath = name;
     state.viewerFullLines = lines;
@@ -200,6 +202,125 @@ test('Context Lens copies labeled evidence and ignores stale responses and legac
   await ctx.loadViewerFile('demo.txt');
   assert.ok(el('research-filters').classList.contains('hidden'));
   assert.match(el('rich-viewer').innerHTML, /Translated/);
+});
+
+test('verified multipart voice takes map both bilingual positions and cancel cleanly', async () => {
+  const { ctx, el, view } = browser();
+  const research = ctx.ResearchExtras;
+  const media = [];
+  let timer;
+  ctx.setTimeout = (fn, ms) => (timer = { fn, ms });
+  ctx.clearTimeout = id => { if (timer === id) timer = null; };
+  ctx.performance = { now: () => 123 };
+  ctx.Audio = class {
+    constructor() { media.push(this); this.duration = 20; }
+    play() { this.paused = false; this.onplaying(); return Promise.resolve(); }
+    pause() { this.paused = true; }
+    removeAttribute(key) { delete this[key]; }
+    load() {}
+  };
+  ctx.api = async url => {
+    assert.match(url, /^\/api\/voice\?.*&check=1$/);
+    return { cached: true, offline: true };
+  };
+  el('offline_mode').checked = true;
+  el('voice-speed').value = '1.25';
+  el('voice-volume').value = '0.4';
+  const base = 'https://static.atlasacademy.io/NA/Audio/ChrVoice_1/';
+  const first = { line_index: 3, other_lines: [{ line_index: 2 }], audio_assets: [base + 'a.mp3', base + 'b.mp3'],
+    delay: [0, 0.25], original_text: 'Original', form_label: 'First', voice_group: 'home',
+    conds: [{ condType: 'friendship', value: 2 }, { condType: 'birthDay' }],
+    play_conds: [{ condType: 'limitCount', value: 3 }, { condType: 'unknown', key: 42 }] };
+  const data = { available: true, schema_version: 1, manifest: { kind: 'voices', txt_sha256: 'ok' },
+    voices: [first, { ...first, audio_assets: [base + 'c.mp3'] }] };
+  view('demo_voices_en.txt', ['# Altria | class=saber | id=100100', '## home', '[A] Source', '[B] Hello'], '');
+  research.setArchive(data, 'ok');
+  ctx.renderViewer();
+  assert.match(el('rich-viewer').innerHTML, /playLine\(2, this\).*playLine\(3, this\)/s);
+  research.playLine(3, { closest: () => ({ after() {} }) });
+  assert.match(media[0].src, /^\/api\/voice\?.*a\.mp3&offline=1$/);
+  ctx.setViewerMode('scene');
+  assert.ok(media[0].paused && !media[0].src);
+  await new Promise(setImmediate);
+  assert.match(el('voice-status').textContent, /Cached · offline/);
+  assert.match(el('voice-take').innerHTML, /Take 1.*Take 2/);
+  assert.match(el('voice-details').textContent, /First.*home.*Original.*Bond level 2.*Birthday.*Ascension 3.*unknown.*42/s);
+  el('voice-play').onclick();
+  const clip = media[1];
+  assert.equal(clip.playbackRate, 1.25);
+  assert.equal(clip.volume, 0.4);
+  el('voice-seek').oninput({ target: { value: 6 } });
+  assert.equal(clip.currentTime, 6);
+  clip.onended();
+  assert.equal(timer.ms, 250);
+  assert.equal(el('voice-clip').textContent, 'Clip 2 / 2');
+  el('voice-play').onclick();
+  assert.equal(timer, null);
+  el('voice-play').onclick();
+  timer.fn();
+  assert.match(media[2].src, /b\.mp3/);
+  el('voice-take').onchange({ target: { value: '1' } });
+  assert.ok(media[2].paused);
+  el('voice-replay').onclick();
+  assert.match(media[3].src, /c\.mp3/);
+  ctx.ReaderExtras.stepScene(1);
+  assert.ok(media[3].paused);
+  el('voice-play').onclick();
+  ctx.switchTab('extract');
+  assert.ok(media[4].paused);
+  research.setArchive(data, 'bad');
+  ctx.setViewerMode('rich');
+  assert.doesNotMatch(el('rich-viewer').innerHTML, /playLine/);
+  data.manifest.kind = 'story';
+  research.setArchive(data, 'ok');
+  ctx.renderViewer();
+  assert.doesNotMatch(el('rich-viewer').innerHTML, /playLine/);
+});
+
+test('Profile Lore escapes official text and never copies hidden comments', async () => {
+  const { ctx, el } = browser();
+  let copied;
+  ctx.navigator = { clipboard: { writeText: async value => { copied = value; } } };
+  const research = ctx.ResearchExtras;
+  const data = { available: true, schema_version: 1, manifest: { kind: 'story', txt_sha256: 'ok' }, lore: [
+    { region: 'NA', name: 'Demo', cv: 'Actor', illustrator: 'Artist', comments: [
+      { condType: 'none', comment: '<public>' }, { condType: 'svtFriendship', condValues: [3], comment: 'Secret' }] },
+    { region: 'JP', name: 'Other', comments: [{ condType: 'none', comment: 'Spoiler' }] },
+  ] };
+  research.setArchive(data, 'ok');
+  research.openLore();
+  assert.ok(el('lore-drawer').open);
+  assert.match(el('lore-content').innerHTML, /Demo.*Actor.*Artist.*&lt;public&gt;.*Other/);
+  assert.doesNotMatch(el('lore-content').innerHTML, /Secret|Spoiler/);
+  await research.copyLore();
+  assert.match(copied, /<public>/);
+  assert.doesNotMatch(copied, /Secret|Spoiler/);
+  el('lore-spoilers').checked = true;
+  el('lore-spoilers').onchange();
+  await research.copyLore();
+  assert.match(copied, /Bond level 3.*Secret.*Spoiler/s);
+  research.setArchive(data, 'stale');
+  assert.ok(el('btn-profile-lore').classList.contains('hidden'));
+  assert.equal(el('lore-drawer').open, false);
+});
+
+test('Quit disconnects only the current server and unregisters page lifecycle callbacks', async () => {
+  const { ctx } = browser();
+  const removed = [];
+  let closed = 0;
+  ctx.EventSource = class {
+    constructor(path) { assert.equal(path, '/api/tab'); }
+    close() { closed++; }
+  };
+  ctx.clearInterval = () => {};
+  ctx.removeEventListener = event => removed.push(event);
+  ctx.api = async url => { assert.equal(url, '/api/shutdown'); return { bye: true }; };
+  ctx.connectTab();
+  ctx.connectTab();
+  await ctx.quitApp();
+  assert.equal(closed, 1);
+  assert.deepEqual(removed, ['pageshow', 'pagehide']);
+  assert.match(ctx.document.body.innerHTML, /Parser stopped/);
 });
 
 test('long cards draw a visible ellipsis and show a warning', () => {

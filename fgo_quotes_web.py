@@ -10,7 +10,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import traceback
 import unicodedata
 import webbrowser
@@ -458,6 +460,103 @@ def _resolve_face_target(url: str, cache_dir: str, region_hint: str = "") -> Tup
     return dest, None
 
 
+_VOICE_TYPES = {'.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav'}
+_VOICE_LOCK = threading.Lock()
+_VOICE_GENERATION = 0
+_VOICE_LIMIT = 32 * 1024 * 1024
+
+
+def _voice_dir(root: Path, region: str) -> Path:
+    folder = root / region / 'Voices'
+    if folder.resolve() != folder or folder.is_symlink() or folder.parent.is_symlink():
+        raise ValueError('Unsafe voice cache directory.')
+    return folder
+
+
+def _resolve_voice_target(url: str, cache_dir: str) -> Path:
+    # Match the original string: URL parsers can silently strip control characters,
+    # empty query delimiters and fragments. Never put remote filenames on disk.
+    match = re.fullmatch(r'https://static\.atlasacademy\.io/([A-Z]{2})/Audio/'
+                         r'(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?i:mp3|wav|ogg)', url)
+    if not match or match[1] not in fgo_quotes.REGIONS or '..' in url:
+        raise ValueError('Expected an official Atlas voice audio URL.')
+    folder = _voice_dir(Path(cache_dir).resolve(), match[1])
+    name = quote_archive.fingerprint(url.encode('ascii')) + Path(url).suffix.lower()
+    path = folder / name
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError('Unsafe voice cache file.')
+    return path
+
+
+def _voice_files(root, region):
+    try:
+        folder = _voice_dir(root, region)
+        for path in folder.glob('*'):
+            try:
+                if (path.suffix.lower() in _VOICE_TYPES and not path.is_symlink()
+                        and path.is_file() and path.resolve() == path):
+                    yield path, path.stat().st_size
+            except (OSError, RuntimeError):
+                continue
+    except (ValueError, RuntimeError, OSError):
+        return
+
+
+def _clear_voice_cache(cache_dir):
+    global _VOICE_GENERATION
+    count = size = 0
+    root = Path(cache_dir).resolve()
+    with _VOICE_LOCK:
+        # A download already in progress must not repopulate a cleared cache.
+        _VOICE_GENERATION += 1
+        for region in fgo_quotes.REGIONS:
+            for path, length in list(_voice_files(root, region)):
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                count += 1
+                size += length
+    return count, size
+
+
+def _fetch_voice(url, dest):
+    generation = _VOICE_GENERATION
+    if _effective_offline():
+        return False
+    with fgo_quotes._get_session().get(url, timeout=15, allow_redirects=False, stream=True) as response:
+        if response.status_code != 200 or response.is_redirect:
+            return False
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile(dir=dest.parent, suffix='.tmp', delete=False)
+        try:
+            with tmp:
+                for chunk in response.iter_content(65536):
+                    if tmp.tell() + len(chunk) > _VOICE_LIMIT:
+                        return False
+                    tmp.write(chunk)
+                if not tmp.tell():
+                    return False
+            with _VOICE_LOCK:
+                if generation != _VOICE_GENERATION or dest.resolve() != dest:
+                    return False
+                os.replace(tmp.name, dest)
+            return True
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def _voice_range(header, size):
+    """Single inclusive byte interval, or None for an unsatisfiable range."""
+    match = re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})', header.strip(), re.I)
+    if not match or not any(match.groups()):
+        return None
+    left, right = match.groups()
+    start = int(left) if left else max(0, size - int(right))
+    end = min(size - 1, int(right)) if left and right else size - 1
+    return (start, end) if start <= end else None
+
+
 def _dir_stats(directory: Path, ext_filter: Optional[str] = None) -> Tuple[int, int]:
     count = 0
     total_bytes = 0
@@ -491,11 +590,15 @@ def _collect_cache_stats(cache_dir: str) -> dict:
         exp_count, exp_bytes = _dir_stats(exp_dir)
         scr_count, scr_bytes = _dir_stats(scr_dir, ".txt")
         face_count, face_bytes = _dir_stats(face_dir, ".png")
+        voice_count = voice_bytes = 0
+        for _, length in _voice_files(root, reg):
+            voice_count += 1
+            voice_bytes += length
 
         war_file = exp_dir / "nice_war.json"
         last_updated = int(war_file.stat().st_mtime) if war_file.exists() else 0
-        reg_files = exp_count + scr_count + face_count
-        reg_bytes = exp_bytes + scr_bytes + face_bytes
+        reg_files = exp_count + scr_count + face_count + voice_count
+        reg_bytes = exp_bytes + scr_bytes + face_bytes + voice_bytes
         grand_files += reg_files
         grand_bytes += reg_bytes
 
@@ -507,6 +610,8 @@ def _collect_cache_stats(cache_dir: str) -> dict:
             "exports_bytes": exp_bytes,
             "faces_count": face_count,
             "faces_bytes": face_bytes,
+            "voices_count": voice_count,
+            "voices_bytes": voice_bytes,
             "has_war": war_file.exists(),
             "has_servants": (exp_dir / "basic_servant.json").exists(),
             "has_script_index": (exp_dir / "script_index.json").exists(),
@@ -753,6 +858,47 @@ def _build_glossary_payload(cache_dir: str, target_lang: str) -> dict:
     }
 
 
+class BrowserTabs:
+    """Count open browser connections per server, not per machine or process name."""
+
+    def __init__(self, server, grace=8):
+        self.server = server
+        self.grace = grace
+        self.lock = threading.Lock()
+        self.count = 0
+        self.timer = None
+        self.stopped = threading.Event()
+
+    def connect(self):
+        with self.lock:
+            self.count += 1
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+
+    def disconnect(self):
+        with self.lock:
+            self.count -= 1
+            if not self.count and not self.stopped.is_set():
+                self._schedule_check()
+
+    def _schedule_check(self):
+        self.timer = threading.Timer(self.grace, self._stop_if_idle)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _stop_if_idle(self):
+        with self.lock:
+            if self.count or self.stopped.is_set() or self.timer is not threading.current_thread():
+                return
+            # Let an already-running extraction or translation finish on tab close.
+            if STATE.running:
+                self._schedule_check()
+                return
+            self.stopped.set()
+        self.server.shutdown()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -823,6 +969,68 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as err:  # noqa: BLE001
             self._try_send_json_error(f"{type(err).__name__}: {err}", status=500)
 
+    def _serve_voice(self, qs):
+        urls = qs.get('url', [])
+        url = urls[0] if len(urls) == 1 else ''
+        try:
+            dest = _resolve_voice_target(url, _configured_cache_dir())
+        except (ValueError, OSError, RuntimeError):
+            self._send_json({'error': 'Invalid voice URL or cache path.'}, status=400)
+            return
+        offline = _effective_offline(_parse_bool_qs(qs, 'offline'))
+        try:
+            cached = dest.is_file() and dest.stat().st_size > 0
+        except OSError:
+            cached = False
+        if _parse_bool_qs(qs, 'check'):
+            self._send_json({'cached': cached, 'offline': offline})
+            return
+        if not cached:
+            if offline:
+                self._send_json({'error': 'Voice not cached (offline mode).'}, status=404)
+                return
+            try:
+                fetched = _fetch_voice(url, dest)
+            except (OSError, ValueError, RuntimeError):
+                fetched = False
+            if not fetched:
+                self._send_json({'error': 'Voice unavailable.'}, status=404)
+                return
+        try:
+            handle = dest.open('rb')
+        except OSError:
+            self._send_json({'error': 'Voice cache unavailable.'}, status=404)
+            return
+        with handle:
+            size = os.fstat(handle.fileno()).st_size
+            header = self.headers.get('Range')
+            interval = _voice_range(header, size) if header is not None else (0, size - 1)
+            if interval is None:
+                self.send_response(416)
+                self.send_header('Content-Range', f'bytes */{size}')
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            start, end = interval
+            remaining = end - start + 1
+            self.send_response(206 if header is not None else 200)
+            self.send_header('Accept-Ranges', 'bytes')
+            if header is not None:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            self.send_header('Content-Length', str(remaining))
+            self.send_header('Content-Type', _VOICE_TYPES[dest.suffix])
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            handle.seek(start)
+            while remaining > 0:
+                chunk = handle.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
     def _handle_get(self) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
@@ -830,6 +1038,25 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in STATIC_FILES:
             filename, content_type = STATIC_FILES[parsed.path]
             self._send_static(filename, content_type)
+            return
+
+        if parsed.path == '/api/tab' and hasattr(self.server, 'tabs'):
+            # Browser-managed connection survives background timer throttling.
+            tabs = self.server.tabs
+            tabs.connect()
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                while not tabs.stopped.is_set():
+                    self.wfile.write(b': connected\n\n')
+                    if tabs.stopped.wait(2):
+                        break
+            except OSError:
+                pass  # Normal page close or reload.
+            finally:
+                tabs.disconnect()
             return
 
         if parsed.path == "/api/init":
@@ -862,6 +1089,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/cache/stats":
             self._send_json(_collect_cache_stats(_configured_cache_dir()))
+            return
+
+        if parsed.path == '/api/voice':
+            self._serve_voice(qs)
             return
 
         if parsed.path == "/api/face":
@@ -1046,6 +1277,14 @@ class Handler(BaseHTTPRequestHandler):
                 offline=bool(body["offline"]) if "offline" in body else None,
             )
             self._send_json({"settings": updated})
+            return
+
+        if parsed.path == '/api/cache/clear-voices':
+            cache_dir = _configured_cache_dir()
+            count, size = _clear_voice_cache(cache_dir)
+            STATE.append_log(f'[cache] Cleared {count} voice clip(s), {size / 1024:.1f} KB.')
+            self._send_json({'cleared_files': count, 'cleared_bytes': size,
+                             'stats': _collect_cache_stats(cache_dir)})
             return
 
         if parsed.path == "/api/cache/clear-translations":
@@ -1557,19 +1796,34 @@ def main():
     url = f"http://127.0.0.1:{port}/"
     if sys.stdout is not None:
         print(f"FGO Quote Parser running at {url}  (press Ctrl+C or click Quit in the browser to stop)")
-    threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    server.tabs = BrowserTabs(server)
+    opener = threading.Timer(0.4, lambda: webbrowser.open(url))
+    opener.daemon = True
+    opener.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        opener.cancel()
+        server.tabs.stopped.set()
         STATE.cancel_event.set()
         server.server_close()
+        deadline = time.monotonic() + 3
+        while STATE.running and time.monotonic() < deadline:
+            time.sleep(0.05)
 
 
 if __name__ == "__main__":
     try:
         main()
+        # After Quit the socket is closed and cancellation has been requested.
+        # Python still joins ThreadPoolExecutor workers at interpreter exit, even
+        # after shutdown(wait=False). Bound stalled HTTP retries in this standalone
+        # process only; never terminate a launcher or another Python instance.
+        exit_guard = threading.Timer(10, os._exit, args=(0,))
+        exit_guard.daemon = True
+        exit_guard.start()
     except Exception:
         _log_startup_error()
         raise

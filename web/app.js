@@ -174,7 +174,12 @@ function faceImg(url, cls) {
 }
 
 function switchTab(name, btn) {
-  if (name !== 'viewer') window.ReaderExtras?.stopScene();
+  if (name !== 'viewer') {
+    window.ReaderExtras?.stopScene();
+    window.ResearchExtras?.stopVoice();
+  } else {
+    window.ResearchExtras?.checkVoice();
+  }
   S.activeTab = name;
   ['extract', 'translate', 'viewer', 'glossary'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
@@ -225,6 +230,7 @@ function applyOfflineUI() {
 }
 
 async function onOfflineToggle() {
+  window.ResearchExtras?.stopVoice();
   applyOfflineUI();
   const off = isOffline();
   try {
@@ -236,6 +242,7 @@ async function onOfflineToggle() {
   } catch (err) {
     document.getElementById('offline_mode').checked = !off;
     applyOfflineUI();
+    window.ResearchExtras?.checkVoice();
     toast(`Could not save offline setting: ${err.message}`);
     return;
   }
@@ -324,6 +331,7 @@ function updateCatchupUI() {
 }
 
 function workspaceChanged() {
+  window.ResearchExtras?.checkVoice();
   window.Pass2Extras?.invalidatePreflight();
   window.ReaderExtras?.refreshFaceLookup();
 }
@@ -940,8 +948,9 @@ function openLastTranslated() {
 }
 
 async function loadViewerFile(path) {
-  if (!path) return;
+  window.ResearchExtras?.stopVoice();
   const request = ++S.viewerRequest;
+  if (!path) return;
   try {
     const [res, archive] = await Promise.all([
       api(`/api/file?path=${encodeURIComponent(path)}`),
@@ -1169,6 +1178,7 @@ function closeExportMenu() {
 }
 
 function renderViewer() {
+  window.ResearchExtras?.resetPlayer();
   const q = document.getElementById('viewer-filter').value.trim().toLowerCase();
   const isReport = S.viewerName.toLowerCase().endsWith('_report.txt');
   const preBox = document.getElementById('viewer-box');
@@ -1704,6 +1714,7 @@ function renderCacheStats(stats) {
         <td>${(info.scripts_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.scripts_bytes)})</span></td>
         <td>${(info.exports_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.exports_bytes)})</span></td>
         <td>${(info.faces_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.faces_bytes)})</span></td>
+        <td>${(info.voices_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.voices_bytes)})</span></td>
         <td class="hint">${esc(badges)}${info.last_updated ? `<br/>Updated: ${esc(formatTimestamp(info.last_updated))}` : ''}</td>
         <td><b>${formatBytes(info.total_bytes)}</b></td>
       </tr>`;
@@ -1722,7 +1733,7 @@ function renderCacheStats(stats) {
     <div class="table-wrap" style="max-height:240px;margin-bottom:10px">
       <table>
         <thead>
-          <tr><th>Region</th><th>Scripts</th><th>Exports</th><th>Faces</th><th>Metadata</th><th>Size</th></tr>
+          <tr><th>Region</th><th>Scripts</th><th>Exports</th><th>Faces</th><th>Voices</th><th>Metadata</th><th>Size</th></tr>
         </thead>
         <tbody>${regionRows}</tbody>
       </table>
@@ -1732,6 +1743,7 @@ function renderCacheStats(stats) {
   `;
   const clearBtn = document.getElementById('btn-clear-tr-cache');
   if (clearBtn) clearBtn.disabled = !(tr.file_count > 0);
+  document.getElementById('btn-clear-voices').disabled = !Object.values(regions).some(info => info.voices_count);
 }
 
 async function refreshCacheStats() {
@@ -1781,8 +1793,36 @@ async function clearTranslationCache() {
   }
 }
 
+async function clearVoiceCache() {
+  if (!confirm('Clear all cached voice clips? Scripts, faces, metadata and translations will be kept.')) return;
+  window.ResearchExtras?.stopVoice();
+  try {
+    const res = await api('/api/cache/clear-voices', {});
+    renderCacheStats(res.stats);
+    window.ResearchExtras?.checkVoice();
+    toast(`Cleared ${res.cleared_files} voice clip(s).`);
+  } catch (err) { toast(err.message); }
+}
+
+let tabConnection, pollTimer;
+function connectTab() {
+  if (!tabConnection && window.EventSource) tabConnection = new EventSource('/api/tab');
+}
+function disconnectTab() {
+  window.ResearchExtras?.stopVoice();
+  tabConnection?.close();
+  tabConnection = null;
+}
+
 async function quitApp() {
-  try { await api('/api/shutdown', {}); } catch (_) {}
+  window.ResearchExtras?.stopVoice();
+  try { await api('/api/shutdown', {}); }
+  catch (err) { toast(`Could not confirm shutdown: ${err.message}`); return; }
+  clearInterval(pollTimer);
+  window.removeEventListener('pageshow', connectTab);
+  window.removeEventListener('pagehide', disconnectTab);
+  window.ResearchExtras?.resetPlayer();
+  disconnectTab();
   document.body.innerHTML = '<div style="padding:40px;text-align:center;color:#93a0b8"><h2>FGO Quote Parser stopped.</h2><p>You can close this browser tab.</p></div>';
 }
 
@@ -1908,6 +1948,7 @@ function bindInteractiveListeners() {
   });
 
   document.addEventListener('keydown', ev => {
+    if (document.querySelector('dialog[open]')) return;
     const modal = document.getElementById('cache-modal');
     const modalOpen = modal && !modal.classList.contains('hidden');
     if (ev.key === 'Escape') {
@@ -1960,6 +2001,9 @@ function bindInteractiveListeners() {
 }
 
 async function init() {
+  connectTab();
+  window.addEventListener('pagehide', disconnectTab);
+  window.addEventListener('pageshow', connectTab);
   const data = await api('/api/init');
   S.outputDir = data.output_dir;
   S.profilesDir = data.profiles_dir;
@@ -2002,7 +2046,7 @@ async function init() {
     checkUpdates();
   }
   pollStatus();
-  setInterval(pollStatus, 700);
+  pollTimer = setInterval(pollStatus, 700);
 }
 
 init();

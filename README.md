@@ -26,7 +26,7 @@ A local, point-and-click browser app and v2 extraction engine for pulling Fate/G
 2. Double-click **`RUN ME.bat`**.
    - It automatically installs `requests` if needed, starts the local server, and opens the app in your default browser.
    - A console may appear briefly during setup. The server runs in the background with `pyw` or `pythonw` when available. If neither is available, keep the console open. Check `server_error.log` in the project folder if startup fails.
-3. Click **Quit** in the browser to stop the server. Closing the tab alone leaves it running.
+3. Click **Quit** to cancel active work and stop this server. Closing the last connected app tab instead lets any active job finish, then stops the server automatically. Allow around 10–12 seconds for disconnect detection and the reload grace period. Refreshing the page or keeping another app tab open keeps the server running. No system-wide Python shutdown is needed.
 
 ### macOS / Linux (or Manual Launch)
 
@@ -65,6 +65,14 @@ New extractions keep the v2.0 TXT format. Each `name.txt` has a `name.archive.js
 In **Rich Reader** or **Scene Mode**, use the evidence pills alongside text search. **On-screen only** selects explicit slot or active talking figure matches. **Offscreen** selects offscreen attributions, not promoted or name-only matches. **Context** opens the Attribution Inspector and the cached source dialogue. Adjust the window from 0 to 25 turns on either side. Markers show choices and branches in script order, not a reconstruction of a single route. Context never downloads a missing script.
 
 Schema 1 has a `manifest`, `story`, `voices`, and `lore`. Story IDs are `region:script_id:dialogue_index` (source positions can shift if the game script changes). Indices are zero-based. `line_index` is the rendered TXT position, or null for omitted rows. Bilingual records link earlier versions via `other_lines`. The primary archive includes review records and voice metadata; review positions are in the review companion, and voice positions refer to the voices TXT. Multiple performances can share one subtitle line. Reports and rejected lists have manifest-only companions. `none` denotes original Japanese, `official` a regional localization, and `machine` a translated body. Offline translation misses retain their source origin.
+
+## Official voices and Profile Lore (v2.1)
+
+Extract My Room or Battle voices, then open the **Voices** TXT and keep its matching archive alongside it. Use **Play** on a Rich Reader line or open **Scene Mode**. The player follows the official clip order and delays. Seek within the current clip, adjust volume or speed, or **Replay** from clip one. The take selector appears when multiple performances share a subtitle. Expand **Voice Details** for the original text, form, group and conditions. Unrecognized rules retain their raw fields.
+
+Viewing a line checks the local cache only. Playing an uncached clip online saves it under `<cache>/<REGION>/Voices/`. Play all parts of each desired take online before going offline. Offline mode never downloads missing audio. **Cache Info → Clear Voice Cache** removes voice audio across regions, not metadata, scripts, faces, translations or extracted files.
+
+**Profile Lore** appears when a verified companion contains cached profiles. It shows regional credits and official comments without contacting Atlas. Locked and JP comments start hidden each time the drawer opens. **Copy Profile Lore** includes only visible text. The app does not read your game account or infer which conditions you have completed.
 
 ## Project Structure
 

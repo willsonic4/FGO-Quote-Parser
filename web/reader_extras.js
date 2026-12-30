@@ -868,7 +868,7 @@
         }
         return;
       }
-      if (S.activeTab !== 'viewer' || S.viewerMode !== 'scene' || byId('context-drawer')?.open) return;
+      if (S.activeTab !== 'viewer' || S.viewerMode !== 'scene' || document.querySelector('dialog[open]')) return;
       const tag = (ev.target?.tagName || '').toLowerCase();
       if (['input', 'textarea', 'select', 'button', 'a'].includes(tag) || ev.target?.isContentEditable) return;
       if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
