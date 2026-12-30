@@ -44,7 +44,12 @@ const S = {
   logAutoScroll: true,
   isRunning: false,
   lastProgressLabel: 'Ready',
+  loadedProfile: '',
+  pendingSave: null,
   savedProfileSig: '',
+  polling: false,
+  startingJob: false,
+  jobEpoch: 0,
   outputDir: '',
   profilesDir: '',
   glossaryFile: '',
@@ -53,6 +58,8 @@ const S = {
   profiles: [],
   lastTranslated: '',
   viewerFullLines: [],
+  viewerRecords: [],
+  filteredRecords: [],
   viewerFilteredLines: [],
   viewerVisibleText: '',
   viewerPath: '',
@@ -166,6 +173,7 @@ function faceImg(url, cls) {
 }
 
 function switchTab(name, btn) {
+  if (name !== 'viewer') window.ReaderExtras?.stopScene();
   S.activeTab = name;
   ['extract', 'translate', 'viewer', 'glossary'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
@@ -230,6 +238,7 @@ async function onOfflineToggle() {
     toast(`Could not save offline setting: ${err.message}`);
     return;
   }
+  workspaceChanged();
   renderSearchTable();
   renderSelected();
   toast(off ? 'Offline mode enabled (local cache only).' : 'Offline mode disabled (online access restored).');
@@ -250,6 +259,7 @@ async function saveCacheDirSetting(showSuccess = true) {
       cache_dir: cacheDir,
       offline: isOffline(),
     });
+    workspaceChanged();
     if (showSuccess) toast('Cache folder saved.');
     return true;
   } catch (err) {
@@ -312,7 +322,13 @@ function updateCatchupUI() {
   }
 }
 
+function workspaceChanged() {
+  window.Pass2Extras?.invalidatePreflight();
+  window.ReaderExtras?.refreshFaceLookup();
+}
+
 function onRegionChange() {
+  workspaceChanged();
   const region = document.getElementById('region').value;
   const outEl = document.getElementById('out_file');
   if (outEl.value) {
@@ -477,36 +493,21 @@ function toggleServant(idx) {
   updateUnsavedIndicator();
 }
 
-function toggleForceId(fid) {
-  const el = document.getElementById('force_ids');
-  const existing = parseIdList(el.value);
-  const idx = existing.indexOf(fid);
-  if (idx >= 0) {
-    existing.splice(idx, 1);
-    el.value = existing.join(' ');
-    toast(`Removed figure ID ${fid} from Force figure IDs.`);
-  } else {
-    existing.push(fid);
-    el.value = existing.join(' ');
-    toast(`Added figure ID ${fid} to Force figure IDs.`);
-  }
+function toggleFigureId(fid, field, add) {
+  const el = document.getElementById(field);
+  const ids = parseIdList(el.value);
+  if (!ids.includes(fid)) return add(fid);
+  el.value = ids.filter(id => id !== fid).join(' ');
   syncIdDependentViews();
+  toast(`Removed figure ID ${fid}.`);
+}
+
+function toggleForceId(fid) {
+  toggleFigureId(fid, 'force_ids', Pass2Extras.forceId);
 }
 
 function toggleExcludeId(fid) {
-  const el = document.getElementById('exclude_ids');
-  const existing = parseIdList(el.value);
-  const idx = existing.indexOf(fid);
-  if (idx >= 0) {
-    existing.splice(idx, 1);
-    el.value = existing.join(' ');
-    toast(`Removed figure ID ${fid} from Exclude figure IDs.`);
-  } else {
-    existing.push(fid);
-    el.value = existing.join(' ');
-    toast(`Added figure ID ${fid} to Exclude figure IDs.`);
-  }
-  syncIdDependentViews();
+  toggleFigureId(fid, 'exclude_ids', Pass2Extras.excludeId);
 }
 
 function removeServant(id) {
@@ -628,12 +629,21 @@ function getProfileSnapshotSig() {
   });
 }
 
-function markProfileClean() {
-  S.savedProfileSig = getProfileSnapshotSig();
+function setLoadedProfile(name, signature) {
+  S.loadedProfile = name;
+  S.pendingSave = null;
+  document.getElementById('loaded-profile').textContent = name ? `Loaded: ${name}` : 'No profile loaded';
+  workspaceChanged();
+  markProfileClean(signature);
+}
+
+function markProfileClean(signature = getProfileSnapshotSig()) {
+  S.savedProfileSig = signature;
   updateUnsavedIndicator();
 }
 
 function updateUnsavedIndicator() {
+  window.Pass2Extras?.invalidatePreflight();
   const saveBtn = document.getElementById('btn-profile-save');
   const badge = document.getElementById('profile-unsaved-hint');
   if (!saveBtn) return;
@@ -679,7 +689,7 @@ async function loadProfile() {
     document.getElementById('out_file').value = `${S.outputDir}${sep}${name}_${region}.txt`;
     renderSearchTable();
     if (S.viewerName.toLowerCase().endsWith('_report.txt')) renderViewer();
-    markProfileClean();
+    setLoadedProfile(name, getProfileSnapshotSig());
     updateAdvancedBadge();
     toast(`Loaded profile '${name}'.`);
   } catch (err) { toast(err.message); }
@@ -711,8 +721,7 @@ function newProfile() {
   const sep = S.outputDir.includes('\\') ? '\\' : '/';
   document.getElementById('out_file').value = `${S.outputDir}${sep}${slug}_${region}.txt`;
   renderSearchTable();
-  S.savedProfileSig = '';
-  updateUnsavedIndicator();
+  setLoadedProfile('', '');
   updateAdvancedBadge();
   toast(`New profile '${slug}' ready.`);
 }
@@ -723,6 +732,9 @@ async function saveProfile() {
     name = prompt('Enter profile name to save:');
     if (!name || !name.trim()) return;
   }
+  if (name !== S.loadedProfile && S.profiles.includes(name) &&
+      !confirm(`Replace profile '${name}' with the current settings?`)) return;
+  const signature = getProfileSnapshotSig();
   const items = Object.values(S.selected);
   const data = {
     label: items.map(r => `${r.name_en || r.name} (${formatClassName(r.className)})`).join(' + '),
@@ -746,7 +758,7 @@ async function saveProfile() {
   try {
     const res = await api('/api/profile/save', { name, data });
     fillProfileList(res.profiles, res.name);
-    markProfileClean();
+    setLoadedProfile(res.name, signature);
     toast(`Saved profile '${res.name}'.`);
   } catch (err) { toast(err.message); }
 }
@@ -758,7 +770,7 @@ async function deleteProfile() {
   try {
     const res = await api('/api/profile/delete', { name });
     fillProfileList(res.profiles, '');
-    markProfileClean();
+    if (S.loadedProfile === name) setLoadedProfile('', '');
     toast(`Deleted profile '${name}'.`);
   } catch (err) { toast(err.message); }
 }
@@ -777,10 +789,16 @@ function getTranslateSettings() {
   };
 }
 
+function startJobRequest() {
+  S.jobEpoch++;
+  S.startingJob = true;
+  setRunButtonsBusy(true);
+}
+
 function setRunButtonsBusy(running) {
   S.isRunning = !!running;
   S.lastProgressLabel = running ? 'Starting...' : 'Ready';
-  ['btn-run', 'btn-batch-run', 'btn-tr-run'].forEach(id => {
+  ['btn-run', 'btn-batch-run', 'btn-tr-run', 'offline_mode', 'btn-profile-save', 'btn-profile-delete'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.disabled = !!running;
   });
@@ -792,16 +810,19 @@ function setRunButtonsBusy(running) {
 }
 
 async function runExtraction() {
+  const name = S.loadedProfile;
+  const signature = getProfileSnapshotSig();
   const tr = getTranslateSettings();
   const offline = isOffline();
-  setRunButtonsBusy(true);
+  startJobRequest();
   try {
     const res = await api('/api/run', {
       region: document.getElementById('region').value,
       cache_dir: document.getElementById('cache_dir').value,
       refresh: offline ? false : document.getElementById('refresh').checked,
       offline,
-      profile_name: document.getElementById('profile-select').value,
+      profile_name: name,
+      loaded_profile: name,
       servant_ids: Object.keys(S.selected),
       force_ids: document.getElementById('force_ids').value,
       exclude_ids: document.getElementById('exclude_ids').value,
@@ -822,11 +843,13 @@ async function runExtraction() {
       out_file: document.getElementById('out_file').value,
     });
     document.getElementById('out_file').value = res.out;
-    if (document.getElementById('profile-select').value) markProfileClean();
+    S.pendingSave = name ? { name, signature, jobId: res.job_id } : null;
     toast('Extraction started.');
   } catch (err) {
     setRunButtonsBusy(false);
     toast(err.message);
+  } finally {
+    S.startingJob = false;
   }
 }
 
@@ -836,7 +859,7 @@ async function runBatch() {
   if (!profiles.length) return toast('Select at least one profile for Batch Run.');
   const tr = getTranslateSettings();
   const offline = isOffline();
-  setRunButtonsBusy(true);
+  startJobRequest();
   try {
     await api('/api/batch', {
       profiles,
@@ -850,6 +873,8 @@ async function runBatch() {
   } catch (err) {
     setRunButtonsBusy(false);
     toast(err.message);
+  } finally {
+    S.startingJob = false;
   }
 }
 
@@ -867,7 +892,7 @@ async function runTranslate() {
   const api_key = engine === 'deepl'
     ? document.getElementById('tr-deepl-key').value
     : document.getElementById('tr-llm-key').value;
-  setRunButtonsBusy(true);
+  startJobRequest();
   try {
     await api('/api/translate', {
       input_path,
@@ -885,6 +910,8 @@ async function runTranslate() {
   } catch (err) {
     setRunButtonsBusy(false);
     toast(err.message);
+  } finally {
+    S.startingJob = false;
   }
 }
 
@@ -918,8 +945,10 @@ async function loadViewerFile(path) {
     S.viewerPath = res.path;
     S.viewerName = res.name || '';
     clearTimeout(S.viewerFilterTimer);
+    S.viewerFilterTimer = null;
     const rawContent = res.content || '';
     S.viewerFullLines = rawContent === '' ? [] : rawContent.replace(/\r?\n$/, '').split('\n');
+    S.viewerRecords = parseViewerRecords(S.viewerFullLines, S.viewerName);
     S.viewerPageLimit = VIEWER_PAGE_SIZE;
     document.getElementById('viewer-meta').textContent = `${res.name} — ${res.line_count} lines (${(res.char_count / 1000).toFixed(1)}k chars)`;
     const sel = document.getElementById('viewer-select');
@@ -933,6 +962,7 @@ async function loadViewerFile(path) {
 function onViewerFilterInput() {
   clearTimeout(S.viewerFilterTimer);
   S.viewerFilterTimer = setTimeout(() => {
+    S.viewerFilterTimer = null;
     S.viewerPageLimit = VIEWER_PAGE_SIZE;
     renderViewer();
   }, 150);
@@ -990,7 +1020,7 @@ function jumpToViewerChapter(idxStr) {
   const idx = Number(idxStr);
   if (!Number.isFinite(idx) || idx < 0) return;
   if (S.viewerMode === 'scene') {
-    window.ReaderExtras?.jumpToChapterLine?.(idx);
+    window.ReaderExtras?.jumpToChapterLine?.(S.filteredRecords[idx]?.lineIndex ?? idx);
     return;
   }
   if (S.viewerMode === 'compare') return;
@@ -1025,6 +1055,35 @@ function parseQuoteLine(line) {
     return { kind: 'quote', speaker: qm[1], speakerId: qm[2] || '', text: qm[3], debug };
   }
   return { kind: 'plain', speaker: '', speakerId: '', text: work, debug };
+}
+
+function parseViewerRecords(lines, fileName) {
+  const voices = /_voices(?:_[a-z]{2,3}(?:-[a-z]+)?)?\.txt$/i.test(fileName);
+  let chapter = '';
+  let speaker = '';
+  let speakerId = '';
+  return lines.map((line, lineIndex) => {
+    const t = line.trim();
+    const parsed = parseQuoteLine(line);
+    if (!t) parsed.kind = 'blank';
+    else if (t.startsWith('## ')) {
+      chapter = t.slice(3).trim();
+      parsed.kind = 'chapter';
+    } else if (t.startsWith('#')) {
+      parsed.kind = 'comment';
+      const header = voices && t.match(/^#\s+(.+?)\s*\|\s*class=[^|]+\|\s*id=(\d+)/);
+      if (header) {
+        chapter = '';
+        speaker = header[1].trim();
+        speakerId = header[2];
+      }
+    } else if (voices && parsed.kind === 'quote') {
+      parsed.voiceCategory = parsed.speaker;
+      parsed.speaker = speaker;
+      parsed.speakerId = speakerId;
+    }
+    return { ...parsed, line, lineIndex, chapter };
+  });
 }
 
 function openSpeakerInGlossary(speaker) {
@@ -1136,6 +1195,7 @@ function renderViewer() {
     return;
   }
 
+  S.filteredRecords = q ? S.viewerRecords.filter(row => row.line.toLowerCase().includes(q)) : S.viewerRecords;
   if (isReport) {
     updateChapterDropdown([], true);
     const annotated = parseReportLines(S.viewerFullLines);
@@ -1165,8 +1225,7 @@ function renderViewer() {
         return `<div class="report-line"><span class="report-line-text">${esc(item.line) || '&nbsp;'}</span></div>`;
       }
       const multi = item.fids.length > 1;
-      const shown = item.fids.slice(0, 4);
-      const btns = shown.map(fid => {
+      const btns = item.fids.map(fid => {
         const tag = multi ? ` ${fid}` : '';
         const isForced = forceSet.has(fid);
         const isExcluded = excludeSet.has(fid);
@@ -1179,10 +1238,11 @@ function renderViewer() {
     return;
   }
 
-  const lines = q ? S.viewerFullLines.filter(l => l.toLowerCase().includes(q)) : S.viewerFullLines;
+  const lines = q ? S.filteredRecords.map(row => row.line) : S.viewerFullLines;
   S.viewerFilteredLines = lines;
   S.viewerVisibleText = lines.join('\n');
-  updateChapterDropdown(lines, false);
+  updateChapterDropdown(lines, S.viewerMode === 'compare');
+  window.ReaderExtras?.onRecordsFiltered();
 
   repBar.classList.add('hidden');
   repBox.classList.add('hidden');
@@ -1249,23 +1309,22 @@ function renderViewer() {
 
   const shownCount = Math.min(lines.length, S.viewerPageLimit);
   const slice = lines.slice(0, shownCount);
-  let currentChapter = '';
   const parts = slice.map((line, idx) => {
     const t = line.trim();
     if (!t) return '<div class="rich-blank"></div>';
     if (t.startsWith('## ')) {
-      currentChapter = t.slice(3).trim();
+      const currentChapter = t.slice(3).trim();
       return `<div class="rich-chapter" id="rich-chapter-${idx}">${esc(currentChapter)}</div>`;
     }
     if (t.startsWith('#')) {
       return `<div class="rich-comment">${esc(t)}</div>`;
     }
-    const parsed = parseQuoteLine(line);
+    const parsed = S.filteredRecords[idx];
     if (parsed.kind === 'quote') {
       const idPill = parsed.speakerId
         ? `<button type="button" class="speaker-id-pill${parsed.speakerId === 'offscreen' ? ' offscreen' : ''}" data-chara-id="${esc(parsed.speakerId)}" title="Character/Figure ID: ${esc(parsed.speakerId)} (click to copy)">[${esc(parsed.speakerId)}]</button>`
         : '';
-      return `<div class="rich-quote" data-line-index="${idx}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(currentChapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
+      return `<div class="rich-quote" data-line-index="${parsed.lineIndex}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(parsed.chapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}${parsed.voiceCategory ? `<span class="hint">${esc(parsed.voiceCategory)}</span>` : ''}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
     }
     return `<div class="rich-plain">${esc(line)}</div>`;
   });
@@ -1283,20 +1342,13 @@ function exportViewer(fmt) {
   }
   const baseName = (S.viewerName || 'quotes').replace(/\.[^.]+$/, '');
   const records = [];
-  let currentChapter = '';
-  S.viewerFilteredLines.forEach((line, idx) => {
-    const t = line.trim();
-    if (!t) return;
-    if (t.startsWith('## ')) {
-      currentChapter = t.slice(3).trim();
-      return;
-    }
-    if (t.startsWith('#')) return;
-    const parsed = parseQuoteLine(line);
+  S.filteredRecords.forEach(parsed => {
+    if (parsed.kind !== 'quote' && parsed.kind !== 'plain') return;
     records.push({
-      line: idx + 1,
-      chapter: currentChapter,
+      line: parsed.lineIndex + 1,
+      chapter: parsed.chapter,
       speaker: parsed.speaker,
+      ...(parsed.voiceCategory ? { voice_category: parsed.voiceCategory } : {}),
       ...(parsed.speakerId ? { character_id: parsed.speakerId } : {}),
       text: parsed.text,
       ...(parsed.debug ? { source: parsed.debug } : {}),
@@ -1312,14 +1364,11 @@ function exportViewer(fmt) {
     mime = 'application/json;charset=utf-8';
   } else if (fmt === 'csv') {
     const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const hasIds = records.some(r => !!r.character_id);
-    const rows = [hasIds ? 'chapter,speaker,character_id,text' : 'chapter,speaker,text'];
-    records.forEach(r => {
-      const cols = hasIds
-        ? [csvCell(r.chapter), csvCell(r.speaker), csvCell(r.character_id || ''), csvCell(r.text)]
-        : [csvCell(r.chapter), csvCell(r.speaker), csvCell(r.text)];
-      rows.push(cols.join(','));
-    });
+    const fields = ['chapter', 'speaker'];
+    if (records.some(r => r.character_id)) fields.push('character_id');
+    if (records.some(r => r.voice_category)) fields.push('voice_category');
+    fields.push('text');
+    const rows = [fields.join(','), ...records.map(r => fields.map(key => csvCell(r[key])).join(','))];
     content = '\uFEFF' + rows.join('\r\n') + '\r\n';
     mime = 'text/csv;charset=utf-8';
   } else if (fmt === 'md') {
@@ -1330,6 +1379,7 @@ function exportViewer(fmt) {
         md.push('', `## ${r.chapter}`, '');
         lastChap = r.chapter;
       }
+      if (r.voice_category) md.push(`*${r.voice_category}*`);
       if (r.speaker && r.character_id) {
         md.push(`- **${r.speaker}** \`[${r.character_id}]\`: ${r.text}`);
       } else if (r.speaker) {
@@ -1729,8 +1779,20 @@ async function quitApp() {
 }
 
 async function pollStatus() {
+  if (S.polling || S.startingJob) return;
+  S.polling = true;
+  const epoch = S.jobEpoch;
   try {
     const st = await api(`/api/status?since=${S.logCursor}`);
+    if (epoch !== S.jobEpoch) return;
+    const pending = S.pendingSave;
+    if (pending && !st.running && st.job_id >= pending.jobId) {
+      S.pendingSave = null;
+      if (st.job_id === pending.jobId && st.saved_profile === pending.name && S.loadedProfile === pending.name) {
+        markProfileClean(pending.signature);
+      }
+    }
+    if (st.log_reset) clearLog();
     if (st.logs && st.logs.length) {
       appendLogLines(st.logs);
     }
@@ -1742,18 +1804,12 @@ async function pollStatus() {
       ? `[${st.progress.stage}] ${st.progress.current}/${st.progress.total} (${pct}%)`
       : st.progress.stage;
 
-    S.isRunning = !!st.running;
+    setRunButtonsBusy(st.running);
     S.lastProgressLabel = label || 'Ready';
     updateHeaderPill();
     updateLogSummary();
-    document.getElementById('btn-run').disabled = st.running;
-    document.getElementById('btn-cancel').disabled = !st.running;
-    document.getElementById('btn-batch-run').disabled = st.running;
-    document.getElementById('btn-tr-run').disabled = st.running;
-    document.getElementById('btn-tr-cancel').disabled = !st.running;
-
-    if (st.job_type === 'translation' || (!st.running && st.last_translated && st.last_translated !== S.lastTranslated)) {
-      document.getElementById('tr-progress-bar').style.width = `${st.running ? pct : 100}%`;
+    if (st.job_type === 'translation') {
+      document.getElementById('tr-progress-bar').style.width = `${st.running ? pct : (st.progress.stage.startsWith('Finished') ? 100 : 0)}%`;
       document.getElementById('tr-progress-text').textContent = label;
     } else {
       document.getElementById('progress-bar').style.width = `${st.running ? pct : (st.progress.stage.startsWith('Finished') ? 100 : 0)}%`;
@@ -1767,7 +1823,11 @@ async function pollStatus() {
       if (prevSig !== nextSig) fillOutputLists(st.output_files);
     }
     if (st.profiles) fillProfileList(st.profiles);
-  } catch (_) {}
+  } catch (_) {
+    // A transient connection failure is retried on the next tick.
+  } finally {
+    S.polling = false;
+  }
 }
 
 function bindInteractiveListeners() {
@@ -1932,6 +1992,7 @@ async function init() {
   if (!isOffline()) {
     checkUpdates();
   }
+  pollStatus();
   setInterval(pollStatus, 700);
 }
 

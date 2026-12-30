@@ -589,7 +589,7 @@ pre.viewer { height: 560px; padding: 14px; overflow: auto; margin: 0; white-spac
 .report-line { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 4px 6px; border-radius: 5px; border-left: 2px solid transparent; }
 .report-line:hover { background: rgba(255, 255, 255, 0.03); }
 .report-line-text { flex: 1; white-space: pre-wrap; word-break: break-word; }
-.report-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; flex-shrink: 0; }
+.report-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; max-width: 100%; }
 
 /* Activity log dock */
 .log-dock { padding: 0; overflow: hidden; }

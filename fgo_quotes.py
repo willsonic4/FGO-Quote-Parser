@@ -100,7 +100,8 @@ class CancelledError(Exception):
 
 
 def log(message: str) -> None:
-    print(message, file=sys.stderr)
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
 
 
 def _is_allowed_static_url(url: str) -> bool:
@@ -612,6 +613,17 @@ def _load_or_build_figure_index(cache_dir: str, region: str) -> Dict[str, List[L
     return {fid: counts.most_common(12) for fid, counts in id_to_names.items() if counts}
 
 
+_QUERY_TERMS_LOCK = threading.Lock()
+
+
+def _read_query_terms(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _translate_search_term(
     query: str,
     target_google_lang: str,
@@ -620,20 +632,20 @@ def _translate_search_term(
 ) -> Optional[str]:
     cache_path = Path(cache_dir) / "translations" / "query_terms.json"
     cache_key = f"{target_google_lang}::{query.casefold()}"
-    try:
-        cached = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
-    except Exception:  # noqa: BLE001
-        cached = {}
-    if cache_key in cached:
-        return cached[cache_key]
+    with _QUERY_TERMS_LOCK:
+        cached = _read_query_terms(cache_path)
+        if cache_key in cached:
+            return cached[cache_key]
     if offline:
         return None
     try:
         res = _translate_google_free([query], target_lang=target_google_lang)
         translated = unicodedata.normalize("NFKC", res[0]).strip() if res else ""
         if translated and translated.casefold() != query.casefold():
-            cached[cache_key] = translated
-            _atomic_write_json(cache_path, cached, indent=2)
+            with _QUERY_TERMS_LOCK:
+                cached = _read_query_terms(cache_path)
+                cached[cache_key] = translated
+                _atomic_write_json(cache_path, cached, indent=2)
             return translated
     except Exception:  # noqa: BLE001
         pass
@@ -976,9 +988,9 @@ def load_nice_servant_export(
     return data
 
 
-def build_servant_figure_ownership(nice_servants: list) -> Dict[str, Set[str]]:
+def build_servant_figure_ownership(nice_servants: list, *, include_story: bool = False) -> Dict[str, Set[str]]:
     """
-    Map non-story figure IDs (ascensions + costumes) -> set of owning servant IDs.
+    Map figures to owning Servants. Only portrait lookup includes shared story sprites.
     Eliminates Artoria/variant bleed across 7-digit, 8-digit, and costume figure IDs.
     """
     owners: Dict[str, Set[str]] = defaultdict(set)
@@ -987,7 +999,7 @@ def build_servant_figure_ownership(nice_servants: list) -> Dict[str, Set[str]]:
             continue
         sid = str(rec["id"])
         for fid, origin in servant_figure_ids(rec).items():
-            if not is_story_origin(origin):
+            if include_story or not is_story_origin(origin):
                 owners[fid].add(sid)
     return owners
 
@@ -1032,12 +1044,16 @@ def find_servant_records(
     if not q_clean:
         raise ValueError("The servant search cannot be empty.")
 
+    base_ids: Set[str] = set()
+
     def collect_for(reg: str, jp_only_flag: bool) -> Dict[str, dict]:
         found: Dict[str, dict] = {}
         for record in load_basic_servants(reg, cache_dir, refresh, log_fn=log_fn, offline=offline):
             if not isinstance(record, dict):
                 continue
             servant_id = str(record.get("id", ""))
+            if not jp_only_flag:
+                base_ids.add(servant_id)
             name = str(record.get("name", ""))
             name_en = str(record.get("_name_en", "") or "")
             class_name = str(record.get("className", ""))
@@ -1062,6 +1078,7 @@ def find_servant_records(
             jp_rows = collect_for("JP", True)
             for sid, r in jp_rows.items():
                 if sid not in rows:
+                    r["jp_only"] = sid not in base_ids
                     rows[sid] = r
         except Exception as error:  # noqa: BLE001
             log_fn(f"[find-servant] Could not check JP servants: {error}")
@@ -1468,7 +1485,7 @@ def write_lines(
     if filename:
         _atomic_write_text(Path(filename), output + "\n")
         log_fn(f"Wrote {len(lines)} {what} to {filename}")
-    else:
+    elif sys.stdout is not None:
         print(output)
 
 
@@ -1781,6 +1798,7 @@ def translate_lines_list(
     except Exception:  # noqa: BLE001
         trans_cache = {}
 
+    _check_cancel(cancel_event)
     parsed_rows: List[Tuple[str, str, str, str, str]] = []
     unique_texts: List[str] = []
     seen_unique: Set[str] = set()
@@ -1914,6 +1932,7 @@ def translate_lines_list(
             for src_item, dst_item in zip(batch, translated):
                 trans_cache[src_item] = dst_item
                 cache_dirty = True
+            _check_cancel(cancel_event)
             done_new += len(batch)
             if on_progress:
                 on_progress(done_new, total_new, f"translate -> {spec['label']} ({engine})")
@@ -1979,6 +1998,7 @@ def translate_lines_list(
             else:
                 out_lines.append(tr_body + extra)
 
+    _check_cancel(cancel_event)
     return out_lines, done_new
 
 
@@ -2022,6 +2042,7 @@ def translate_quote_file(
         offline=offline,
     )
 
+    _check_cancel(cancel_event)
     _atomic_write_text(out_path, "\n".join(out_lines) + "\n")
     on_log(f"[translate] Saved translated file to {out_path}")
     return {"out": str(out_path), "translated_new": done_new, "total_lines": len(raw_lines)}
@@ -2266,6 +2287,86 @@ def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
         raise CancelledError("Extraction cancelled by user.")
 
 
+def apply_figure_overrides(allowed_ids, dropped_figures, forced_ids, excluded_ids):
+    """Explicit exclusion wins over force; force wins over story-mode defaults."""
+    for cid in forced_ids:
+        dropped_figures.pop(cid, None)
+        allowed_ids[cid] = "--chara-id (forced)"
+    for fid in excluded_ids:
+        if fid in allowed_ids:
+            dropped_figures[fid] = "--exclude-chara-id"
+            del allowed_ids[fid]
+
+
+def resolve_identity(
+    allowed_ids, excluded_ids, dropped_figures, figure_owners, selected_ids,
+    forced_set, id_to_names, name_to_ids, user_aliases, auto_alias_keys,
+    excluded_names, selected_variant_tags, story_figures, case_sensitive=False,
+):
+    """Refine the three figure collections in place and return alias decisions."""
+    learned: Set[str] = set()
+    ambiguous_aliases: Dict[str, List[str]] = {}
+
+    def owned_by_other(fid: str) -> Optional[str]:
+        owners = figure_owners.get(str(fid))
+        if owners:
+            if owners & selected_ids:
+                return None
+            return sorted(owners)[0]
+        return None
+
+    # Drop any figure belonging exclusively to another (unselected) servant
+    for fid, origin in list(allowed_ids.items()):
+        other = owned_by_other(fid)
+        if other and not origin.startswith("--chara-id"):
+            dropped_figures[fid] = f"figure belongs to unselected servant {other}"
+            del allowed_ids[fid]
+
+    # Also proactively exclude figures of other variants that share our aliases (e.g. other Artorias)
+    if selected_ids and figure_owners:
+        for fid, owners in figure_owners.items():
+            if fid in allowed_ids or fid in forced_set or (owners & selected_ids):
+                continue
+            for bname in id_to_names.get(fid, {}):
+                bkey = normalize_name(bname, case_sensitive)
+                if bkey in (user_aliases | auto_alias_keys):
+                    excluded_ids.add(fid)
+                    break
+
+    trusted_names = set(user_aliases | auto_alias_keys)
+    for fid, origin in allowed_ids.items():
+        if is_story_origin(origin):
+            continue
+        for name in id_to_names.get(fid, {}):
+            key = normalize_name(name, case_sensitive)
+            if key and not is_masked_name(key) and key not in GENERIC_NAMES:
+                trusted_names.add(key)
+
+    if story_figures == "auto":
+        for fid, reason in validate_story_figures(
+            allowed_ids, id_to_names, trusted_names, selected_variant_tags, case_sensitive
+        ).items():
+            dropped_figures[fid] = reason
+            del allowed_ids[fid]
+    excluded_ids |= set(dropped_figures)
+
+    for fid in allowed_ids:
+        for name in id_to_names.get(fid, {}):
+            key = normalize_name(name, case_sensitive)
+            if not key or is_masked_name(key) or key in GENERIC_NAMES:
+                continue
+            if set(name_to_ids[key]) <= set(allowed_ids):
+                learned.add(key)
+    effective_aliases = (user_aliases | auto_alias_keys | learned) - excluded_names
+
+    for key in effective_aliases:
+        others = [fid for fid in name_to_ids.get(key, {}) if fid not in allowed_ids]
+        if others:
+            ambiguous_aliases[key] = sorted(others)
+
+    return effective_aliases, learned, ambiguous_aliases
+
+
 def _extract_single_region(
     config: ExtractionConfig,
     region: str,
@@ -2339,12 +2440,7 @@ def _extract_single_region(
             else:
                 raise err
 
-    for cid in config.chara_ids:
-        allowed_ids[cid] = "--chara-id (forced)"
-    for fid in excluded_ids:
-        if fid in allowed_ids:
-            dropped_figures[fid] = "--exclude-chara-id"
-            del allowed_ids[fid]
+    apply_figure_overrides(allowed_ids, dropped_figures, config.chara_ids, excluded_ids)
 
     if figure_mode and not allowed_ids:
         raise ValueError(f"No figure IDs could be determined for {region}; add a Force figure ID.")
@@ -2427,14 +2523,6 @@ def _extract_single_region(
         figure_owners = build_servant_figure_ownership(nice_servants) if nice_servants else {}
         selected_ids = {str(s) for s in config.servant_ids}
 
-        def owned_by_other(fid: str) -> Optional[str]:
-            owners = figure_owners.get(str(fid))
-            if owners:
-                if owners & selected_ids:
-                    return None
-                return sorted(owners)[0]
-            return None
-
         # Use persistent script_index.json to avoid re-reading thousands of scripts from disk
         disk_index = {} if refresh else load_script_index(cache_dir, region)
         urls_to_scan = [u for u in sorted(urls) if script_id_from_url(u) not in disk_index]
@@ -2485,55 +2573,11 @@ def _extract_single_region(
         if scanned_all and id_to_names:
             save_figure_index(cache_dir, region, id_to_names)
 
-        # Drop any figure belonging exclusively to another (unselected) servant
-        for fid, origin in list(allowed_ids.items()):
-            other = owned_by_other(fid)
-            if other and not origin.startswith("--chara-id"):
-                dropped_figures[fid] = f"figure belongs to unselected servant {other}"
-                del allowed_ids[fid]
-
-        # Also proactively exclude figures of other variants that share our aliases (e.g. other Artorias)
-        if selected_ids and figure_owners:
-            forced_set = set(config.chara_ids)
-            for fid, owners in figure_owners.items():
-                if fid in allowed_ids or fid in forced_set or (owners & selected_ids):
-                    continue
-                for bname in id_to_names.get(fid, {}):
-                    bkey = normalize_name(bname, case_sensitive)
-                    if bkey in (user_aliases | auto_alias_keys):
-                        excluded_ids.add(fid)
-                        break
-
-        trusted_names = set(user_aliases | auto_alias_keys)
-        for fid, origin in allowed_ids.items():
-            if is_story_origin(origin):
-                continue
-            for name in id_to_names.get(fid, {}):
-                key = normalize_name(name, case_sensitive)
-                if key and not is_masked_name(key) and key not in GENERIC_NAMES:
-                    trusted_names.add(key)
-
-        if config.story_figures == "auto":
-            for fid, reason in validate_story_figures(
-                allowed_ids, id_to_names, trusted_names, selected_variant_tags, case_sensitive
-            ).items():
-                dropped_figures[fid] = reason
-                del allowed_ids[fid]
-        excluded_ids |= set(dropped_figures)
-
-        for fid in allowed_ids:
-            for name in id_to_names.get(fid, {}):
-                key = normalize_name(name, case_sensitive)
-                if not key or is_masked_name(key) or key in GENERIC_NAMES:
-                    continue
-                if set(name_to_ids[key]) <= set(allowed_ids):
-                    learned.add(key)
-        effective_aliases = (user_aliases | auto_alias_keys | learned) - excluded_names
-
-        for key in effective_aliases:
-            others = [fid for fid in name_to_ids.get(key, {}) if fid not in allowed_ids]
-            if others:
-                ambiguous_aliases[key] = sorted(others)
+        effective_aliases, learned, ambiguous_aliases = resolve_identity(
+            allowed_ids, excluded_ids, dropped_figures, figure_owners, selected_ids,
+            set(config.chara_ids), id_to_names, name_to_ids, user_aliases, auto_alias_keys,
+            excluded_names, selected_variant_tags, config.story_figures, case_sensitive,
+        )
 
         on_log(f"[{region} identity] figure IDs: {sorted(allowed_ids)}")
         if dropped_figures:
@@ -2577,14 +2621,16 @@ def _extract_single_region(
         ]
         scripts_processed = 0
 
+    candidate_reads = 0
     for url, text in iter_loaded_scripts(
         pass2_urls, cache_dir, config.workers,
         label=f"{stage_prefix}pass 2/2 dialogue" if figure_mode else f"{stage_prefix}scripts",
-        failures=None if figure_mode else failures,
+        failures=failures,
         quiet_errors=figure_mode,
         log_fn=on_log, progress_fn=on_progress, cancel_event=cancel_event,
         offline=offline,
     ):
+        candidate_reads += 1
         script_bindings = parse_chara_sets(text)
         if not figure_mode:
             if required_ids and not ({b.chara_id for b in script_bindings} & required_ids):
@@ -2641,6 +2687,15 @@ def _extract_single_region(
                 excluded_counts[reason] += 1
 
     _check_cancel(cancel_event)
+
+    failures = list(dict(failures).items())
+    if failures:
+        on_log(f"[warning] {region} incomplete: {len(failures)} script(s) unreadable.")
+        if not candidate_reads:
+            raise RuntimeError(
+                f"{region}: no candidate scripts could be read ({len(failures)} failed). "
+                "Existing outputs preserved. Check the cache or retry online."
+            )
 
     promoted = 0
     if figure_mode and config.promote_same_script and review:
@@ -2759,7 +2814,7 @@ def _extract_single_region(
     report += ["", "Results:",
                f"  scripts selected: {len(urls)}",
                f"  scripts processed: {scripts_processed}",
-               f"  candidate scripts parsed (pass 2): {len(pass2_urls)}",
+               f"  candidate scripts parsed (pass 2): {candidate_reads}/{len(pass2_urls)}",
                f"  scripts failed to download: {len(failures)}",
                f"  confirmed quotes: {len(confirmed)}" + (f" ({dedup_skipped} duplicates removed)" if dedup_skipped else ""),
                f"    by attribution: {dict(confidence_counts)}" + (f", promoted same-script: {promoted}" if promoted else ""),
@@ -2802,6 +2857,8 @@ def _extract_single_region(
         "records": records,
         "missing_servants": missing_servants,
         "script_ids": all_script_ids,
+        "candidate_reads": candidate_reads,
+        "failed_scripts": len(failures),
         "confirmed_lines": confirmed_lines,
         "confirmed_count": len(confirmed),
         "review_lines": review_lines,
@@ -2865,17 +2922,14 @@ def run_extraction(
         stage_prefix=f"{config.region} " if do_jp_catchup else "",
     )
 
-    if config.profile and config.save_profile:
-        save_profile(config.profile, profile_from_config(config, base["records"]), log_fn=on_log)
-    elif config.save_profile and base["records"]:
-        name = "+".join(slugify(f"{r.get('name')}_{r.get('className')}") for r in base["records"])
-        save_profile(name, profile_from_config(config, base["records"]), log_fn=on_log)
-
+    _check_cancel(cancel_event)
     final_confirmed = list(base["confirmed_lines"])
     final_review = list(base["review_lines"])
     final_rejected = list(base["rejected_lines"])
     final_report = list(base["report_lines"])
     final_voices = list(base["voice_rows"])
+    candidate_reads = base["candidate_reads"]
+    failed_scripts = base["failed_scripts"]
     jp_extra_count = 0
 
     if do_jp_catchup:
@@ -2897,6 +2951,8 @@ def run_extraction(
             stage_prefix="JP catch-up ",
         )
 
+        candidate_reads += jp["candidate_reads"]
+        failed_scripts += jp["failed_scripts"]
         jp_raw_quotes = jp["confirmed_lines"]
         jp_extra_count = jp["confirmed_count"]
         if jp_raw_quotes:
@@ -2970,10 +3026,19 @@ def run_extraction(
 
         final_report += ["", "=" * 68, ""] + jp["report_lines"]
 
+    if not candidate_reads:
+        raise RuntimeError("No candidate scripts could be read. Existing outputs preserved. Check identity settings and cache.")
+    _check_cancel(cancel_event)
+    if config.profile and config.save_profile:
+        save_profile(config.profile, profile_from_config(config, base["records"]), log_fn=on_log)
+    elif config.save_profile and base["records"]:
+        name = "_".join(slugify(f"{r.get('name')}_{r.get('className')}") for r in base["records"])
+        save_profile(name, profile_from_config(config, base["records"]), log_fn=on_log)
+
     write_lines(final_confirmed, config.out, "quotes", log_fn=on_log)
     if not base["figure_mode"] and not do_jp_catchup:
         on_log(f"[done] {len(final_confirmed)} quotes (alias-only mode).")
-        return {"confirmed": len(final_confirmed), "review": 0, "rejected": 0, "out": config.out}
+        return {"confirmed": len(final_confirmed), "failed_scripts": failed_scripts, "review": 0, "rejected": 0, "out": config.out}
 
     review_file = config.review_out or sibling_file(config.out, "_review")
     report_file = config.report or sibling_file(config.out, "_report")
@@ -2993,6 +3058,7 @@ def run_extraction(
     return {
         "confirmed": len(final_confirmed),
         "jp_extra": jp_extra_count,
+        "failed_scripts": failed_scripts,
         "review": len(final_review),
         "rejected": len(final_rejected),
         "out": config.out,

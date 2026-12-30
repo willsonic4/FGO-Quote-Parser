@@ -36,6 +36,16 @@
       </span>`;
   }
 
+  let preflightToken = 0;
+
+  function invalidatePreflight() {
+    preflightToken++;
+    byId('preflight-results')?.classList.add('hidden');
+    byId('preflight-badge')?.classList.add('hidden');
+    const button = byId('btn-preflight');
+    if (button) button.disabled = false;
+  }
+
   function renderPreflight(data) {
     const results = byId('preflight-results');
     const badge = byId('preflight-badge');
@@ -46,7 +56,7 @@
     const warnings = data.warnings || [];
     const findings = ambiguous.length + conflicts.length + jpOnly.length;
     if (badge) {
-      badge.textContent = findings ? `${findings} finding${findings === 1 ? '' : 's'}` : 'Clear';
+      badge.textContent = data.incomplete ? 'Incomplete cache' : findings ? `${findings} finding${findings === 1 ? '' : 's'}` : 'Clear';
       badge.classList.remove('hidden');
       badge.classList.toggle('danger', findings > 0);
       badge.classList.toggle('warn', findings === 0);
@@ -86,10 +96,12 @@
       ${ambiguous.length ? `<div class="preflight-section"><div class="eyebrow">Ambiguous aliases</div>${ambiguousHtml}</div>` : ''}
       ${conflicts.length ? `<div class="preflight-section"><div class="eyebrow">Unselected variant / figure conflicts</div>${conflictHtml}</div>` : ''}
       ${jpOnly.length ? `<div class="preflight-section"><div class="eyebrow">JP-only servants</div>${jpHtml}</div>` : ''}
-      ${!ambiguous.length && !conflicts.length && !jpOnly.length ? '<div class="hint">No identity issues detected in the cached script index.</div>' : ''}`;
+      ${!data.incomplete && !ambiguous.length && !conflicts.length && !jpOnly.length ? '<div class="hint">No identity issues detected in the cached script index.</div>' : ''}`;
   }
 
   async function runPreflight() {
+    invalidatePreflight();
+    const token = preflightToken;
     const btn = byId('btn-preflight');
     const results = byId('preflight-results');
     if (btn) btn.disabled = true;
@@ -108,12 +120,13 @@
     };
     try {
       const data = await api('/api/preflight', payload);
-      renderPreflight(data);
+      if (token === preflightToken) renderPreflight(data);
     } catch (err) {
+      if (token !== preflightToken) return;
       if (results) results.innerHTML = `<div class="hint">Preflight failed: ${esc(err.message)}</div>`;
       toast(err.message);
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn && token === preflightToken) btn.disabled = false;
     }
   }
 
@@ -142,24 +155,17 @@
     moveId(id, 'exclude_ids', 'force_ids', 'Excluded');
   }
 
+  function sibling(name) {
+    const stem = String(name || '').replace(/\.txt$/i, '').toLowerCase();
+    const root = stem.replace(/_(jp_raw|en|ja|ko|zh-tw|zh-cn|es|fr|de)$/, '');
+    return { root, raw: stem.endsWith('_jp_raw'), base: root === stem };
+  }
+
   function suggestCompareFile(files) {
-    const base = (S.viewerName || '').replace(/\.txt$/i, '');
-    let stems = [];
-    if (/_jp_raw$/i.test(base)) {
-      const root = base.replace(/_jp_raw$/i, '');
-      stems = [root, `${root}_en`, `${root}_ja`, `${root}_ko`, `${root}_zh-TW`, `${root}_zh-CN`];
-    } else if (/_(en|ja|ko|zh-TW|zh-CN)$/i.test(base)) {
-      const root = base.replace(/_(en|ja|ko|zh-TW|zh-CN)$/i, '');
-      stems = [`${root}_jp_raw`, root, `${root}_en`, `${root}_ja`, `${root}_ko`, `${root}_zh-TW`, `${root}_zh-CN`];
-    } else {
-      stems = [`${base}_jp_raw`, `${base}_en`, `${base}_ja`, `${base}_ko`, `${base}_zh-TW`, `${base}_zh-CN`];
-    }
-    const candidates = stems.map(stem => `${stem}.txt`.toLowerCase());
-    for (const candidate of candidates) {
-      const hit = files.find(file => file.name.toLowerCase() === candidate);
-      if (hit) return hit.path;
-    }
-    return '';
+    const primary = sibling(S.viewerName);
+    const siblings = files.filter(file => sibling(file.name).root === primary.root);
+    return (siblings.find(file => primary.raw ? sibling(file.name).base : sibling(file.name).raw)
+      || siblings.find(file => sibling(file.name).base) || siblings[0])?.path || '';
   }
 
   function populateCompareFiles() {
@@ -211,7 +217,7 @@
     const rt = (right.text || '').trim();
     if (!lt && !rt) return false;
     if (lt !== rt) return true;
-    return left.kind !== right.kind;
+    return left.kind !== right.kind || left.speaker !== right.speaker || left.speakerId !== right.speakerId;
   }
 
   async function loadCompareFile(path) {
@@ -262,20 +268,28 @@
     return `<div class="compare-plain">${esc(side.text)}</div>`;
   }
 
-  function stripTxtName(name) {
-    return String(name || '').replace(/\.txt$/i, '');
+  function isJpRawSibling(leftName, rightName) {
+    const left = sibling(leftName);
+    const right = sibling(rightName);
+    return left.root === right.root && left.raw !== right.raw;
   }
 
-  function isJpRawSibling(leftName, rightName) {
-    const left = stripTxtName(leftName);
-    const right = stripTxtName(rightName);
-    if (/_jp_raw$/i.test(left)) {
-      return right.toLowerCase() === left.replace(/_jp_raw$/i, '').toLowerCase();
+  // Collapse only source-verified bilingual groups, not ordinary adjacent dialogue.
+  function translatedRows(rows, source) {
+    if (rows.length <= source.length) return rows;
+    const result = [];
+    for (let i = 0; i < rows.length; i++) {
+      const original = source[result.length];
+      const row = rows[i];
+      if (row.kind === 'quote' && row.raw.trim() === original?.raw.trim() &&
+          rows[i + 1]?.kind === 'quote' && (!rows[i + 2] || rows[i + 2].kind === 'blank')) {
+        result.push(rows[i + 1]);
+        i += 2;
+      } else {
+        result.push(row);
+      }
     }
-    if (/_jp_raw$/i.test(right)) {
-      return left.toLowerCase() === right.replace(/_jp_raw$/i, '').toLowerCase();
-    }
-    return false;
+    return result;
   }
 
   function findJpOnlyMarker(lines) {
@@ -318,16 +332,20 @@
         }
       }
     }
+    if (left.length > right.length) left = translatedRows(left, right);
+    else right = translatedRows(right, left);
     updateCompareSpeakerOptions(left, right);
     if (leftMeta) leftMeta.textContent = `${S.viewerName || 'Primary'}${alignedSide === 'left' ? ' · JP-only section' : ''} · ${left.length.toLocaleString()} lines`;
     if (rightMeta) rightMeta.textContent = `${compare.secondaryName || 'Secondary'}${alignedSide === 'right' ? ' · JP-only section' : ''} · ${right.length.toLocaleString()} lines`;
     const empty = { kind: 'missing', speaker: '', speakerId: '', text: '', raw: '', index: -1 };
     const maxLen = Math.max(left.length, right.length);
+    const query = normalize(byId('viewer-filter')?.value);
     const speakerKey = normalize(compare.speaker);
     const rows = [];
     for (let i = 0; i < maxLen; i += 1) {
       const l = left[i] || empty;
       const r = right[i] || empty;
+      if (query && !normalize(l.raw).includes(query) && !normalize(r.raw).includes(query)) continue;
       if (speakerKey && normalize(l.speaker) !== speakerKey && normalize(r.speaker) !== speakerKey) continue;
       const diff = isCompareDiff(l, r);
       if (compare.diffOnly && !diff) continue;
@@ -429,6 +447,8 @@
     compare.diffOnly = false;
     const diff = byId('compare-diff-only');
     if (diff) diff.checked = false;
+    const file = byId('compare-file');
+    if (file) file.value = '';
     const speaker = byId('compare-speaker');
     if (speaker) speaker.value = '';
     if (S.viewerMode === 'compare') renderCompare();
@@ -444,6 +464,7 @@
 
   window.Pass2Extras = {
     init,
+    invalidatePreflight,
     runPreflight,
     renderPreflight,
     forceId,
