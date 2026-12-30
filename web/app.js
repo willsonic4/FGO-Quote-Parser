@@ -173,6 +173,21 @@ function faceImg(url, cls) {
   return `<img class="${cls}" src="${esc(faceProxyUrl(url))}" alt="" loading="lazy" onerror="this.style.display='none'" />`;
 }
 
+function initTheme() {
+  const select = document.getElementById('ui-theme');
+  const apply = value => {
+    select.value = ['astral', 'gold', 'archive'].includes(value) ? value : 'astral';
+    document.documentElement.dataset.theme = select.value;
+  };
+  let saved;
+  try { saved = localStorage.getItem('fgo_ui_theme'); } catch (_) { /* Use the default. */ }
+  apply(saved);
+  select.addEventListener('change', () => {
+    apply(select.value);
+    try { localStorage.setItem('fgo_ui_theme', select.value); } catch (_) { /* Session only. */ }
+  });
+}
+
 function switchTab(name, btn) {
   if (name !== 'viewer') {
     window.ReaderExtras?.stopScene();
@@ -184,9 +199,15 @@ function switchTab(name, btn) {
   ['extract', 'translate', 'viewer', 'glossary'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
   });
-  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(b => {
+    b.classList.remove('active');
+    b.removeAttribute('aria-current');
+  });
   const targetBtn = btn || document.querySelector(`.tab[data-tab="${name}"]`);
-  if (targetBtn) targetBtn.classList.add('active');
+  if (targetBtn) {
+    targetBtn.classList.add('active');
+    targetBtn.setAttribute('aria-current', 'page');
+  }
   if (name === 'glossary' && !S.glossaryLoaded) {
     loadGlossary();
   }
@@ -400,7 +421,7 @@ function renderSearchTable() {
   const body = document.getElementById('search-body');
   const st = S.searchState[S.searchMode] || { message: '' };
   if (S.searchMode === 'servants') {
-    head.innerHTML = '<tr><th>ID</th><th>No.</th><th>Class</th><th>Servant</th><th></th></tr>';
+    head.innerHTML = '<tr><th>Servant</th><th>Class</th><th>No.</th><th>ID</th><th></th></tr>';
     if (!S.searchRows.length) {
       body.innerHTML = `<tr><td colspan="5" class="empty-cell">${esc(st.message || 'Search for a Servant by name, class, collection number, or ID.')}</td></tr>`;
       return;
@@ -411,12 +432,9 @@ function renderSearchTable() {
       const btnTxt = isAdded ? '✓ Added' : '+ Add';
       return `
       <tr ondblclick="addServant(${i})">
-        <td><code>${esc(r.id)}</code></td>
-        <td>${esc(r.collectionNo)}</td>
-        <td><span class="badge-origin origin-servant">${esc(formatClassName(r.className))}</span></td>
         <td>
           <div class="servant-cell">
-            ${faceImg(r.face, 'face-thumb')}
+            <span class="portrait">${faceImg(r.face, 'face-thumb')}</span>
             <div>
               <span class="servant-name">${esc(r.name)}</span>${r.name_en ? ` <span class="hint">(${esc(r.name_en)})</span>` : ''}
               ${rarityBadge(r.rarity)}
@@ -424,6 +442,9 @@ function renderSearchTable() {
             </div>
           </div>
         </td>
+        <td><span class="badge-origin origin-servant">${esc(formatClassName(r.className))}</span></td>
+        <td>${esc(r.collectionNo)}</td>
+        <td><code>${esc(r.id)}</code></td>
         <td><button class="${btnCls}" onclick="toggleServant(${i})">${btnTxt}</button></td>
       </tr>`;
     }).join('');
@@ -540,12 +561,12 @@ function renderSelected() {
   const items = Object.values(S.selected);
   if (count) count.textContent = String(items.length);
   if (!items.length) {
-    box.innerHTML = '<span class="hint">No servants selected — search on the left to build a run.</span>';
+    box.innerHTML = '<span class="hint">Add Servants from the registry to build your roster.</span>';
     return;
   }
   box.innerHTML = items.map(r => `
     <span class="chip">
-      ${faceImg(r.face, 'chip-face')}
+      <span class="portrait">${faceImg(r.face, 'chip-face')}</span>
       <span>${esc(r.name_en || r.name)} <span class="hint">#${esc(r.id)} · ${esc(formatClassName(r.className))}</span></span>
       ${rarityBadge(r.rarity)}
       ${r.jp_only ? '<span class="badge-jp">JP</span>' : ''}
@@ -989,7 +1010,9 @@ function onViewerFilterInput() {
 function setViewerMode(mode) {
   S.viewerMode = mode === 'raw' ? 'raw' : (mode === 'scene' ? 'scene' : (mode === 'compare' ? 'compare' : 'rich'));
   ['rich', 'raw', 'scene', 'compare'].forEach(m => {
-    document.getElementById('btn-mode-' + m)?.classList.toggle('active', S.viewerMode === m);
+    const button = document.getElementById('btn-mode-' + m);
+    button?.classList.toggle('active', S.viewerMode === m);
+    button?.setAttribute('aria-pressed', String(S.viewerMode === m));
   });
   renderViewer();
 }
@@ -1049,7 +1072,7 @@ function jumpToViewerChapter(idxStr) {
   if (S.viewerMode === 'rich') {
     const target = document.getElementById(`rich-chapter-${idx}`);
     if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      target.scrollIntoView({ block: 'start' });
       target.classList.add('flash');
       setTimeout(() => target.classList.remove('flash'), 1200);
     }
@@ -1344,7 +1367,7 @@ function renderViewer() {
       const idPill = parsed.speakerId
         ? `<button type="button" class="speaker-id-pill${parsed.speakerId === 'offscreen' ? ' offscreen' : ''}" data-chara-id="${esc(parsed.speakerId)}" title="Character/Figure ID: ${esc(parsed.speakerId)} (click to copy)">[${esc(parsed.speakerId)}]</button>`
         : '';
-      return `<div class="rich-quote" data-line-index="${parsed.lineIndex}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(parsed.chapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}${parsed.voiceCategory ? `<span class="hint">${esc(parsed.voiceCategory)}</span>` : ''}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span>${window.ResearchExtras?.contextButton?.(parsed) || ''}</div>`;
+      return `<div class="rich-quote" data-line-index="${parsed.lineIndex}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(parsed.chapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}${parsed.voiceCategory ? `<span class="hint">${esc(parsed.voiceCategory)}</span>` : ''}<span class="rich-text" tabindex="0" role="button" title="Select for Quote Card">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span>${window.ResearchExtras?.contextButton?.(parsed) || ''}</div>`;
     }
     return `<div class="rich-plain">${esc(line)}</div>`;
   });
@@ -1900,6 +1923,12 @@ function bindInteractiveListeners() {
 
   const richBox = document.getElementById('rich-viewer');
   if (richBox) {
+    richBox.addEventListener('keydown', ev => {
+      if (ev.target.matches('.rich-text') && (ev.key === 'Enter' || ev.key === ' ')) {
+        ev.preventDefault();
+        ev.target.click();
+      }
+    });
     richBox.addEventListener('click', ev => {
       const pill = ev.target.closest('.speaker-pill');
       if (pill && pill.dataset.speaker) {
@@ -2004,6 +2033,7 @@ function bindInteractiveListeners() {
 }
 
 async function init() {
+  initTheme();
   connectTab();
   window.addEventListener('pagehide', disconnectTab);
   window.addEventListener('pageshow', connectTab);

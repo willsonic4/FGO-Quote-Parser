@@ -7,43 +7,31 @@
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-core" viewBox="0 0 48 48"><path d="M24 1 39 24 24 47 9 24Z M24 11 32 24 24 37 16 24Z"/><circle cx="24" cy="24" r="17" stroke-dasharray="23 3.7"/><path d="M0 24h18l6-9 6 9h18M24 27v6"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5M8 21H3v-5M1 12h6m10 0h6M12 5l5 7-5 7-5-7Z"/></symbol>
+  <symbol id="i-lang" viewBox="0 0 24 24"><path d="M2 5h13M8 2v3m4 0C11 11 7 15 2 17M5 9c1 2 3 4 6 6m1 6 5-12 5 12m-8-4h6"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 4v14q6-1 10 2 4-3 10-2V4q-6-1-10 2v14M6 8l3 1m-3 3 3 1"/></symbol>
+  <symbol id="i-index" viewBox="0 0 24 24"><path d="M5 19V5q0-2 2-2h12v14H7a2 2 0 0 0 0 4h12M9 3v14m4-10h3m-3 4h2"/></symbol>
+  <symbol id="i-cache" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3.5"/><path d="M4 6v12c0 4.5 16 4.5 16 0V6M4 12c0 4.5 16 4.5 16 0"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v9m5-6a9 9 0 1 1-10 0"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 19V5h8l2 3h8v3M2 19l3-8h17l-3 8Z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="i-card" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="m5 18 5-6 4 5 2-2 4 4"/><circle cx="14" cy="8" r="2"/></symbol>
+  <symbol id="i-pack" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5Z M2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+</svg>
 <header class="app-header">
-  <div class="brand">
-    <span class="brand-mark" aria-hidden="true"><span></span></span>
-    <div class="brand-text">
-      <span class="brand-title">FGO Quote Parser</span>
-      <span class="brand-sub">Chaldea Archive · local workspace</span>
-    </div>
-    <span class="pill" id="header-status">Ready</span>
-  </div>
-  <nav class="tabs" aria-label="Workspace sections">
-    <button class="tab active" data-tab="extract" onclick="switchTab('extract', this)"><span class="tab-num">01</span><span>Extract</span></button>
-    <button class="tab" data-tab="translate" onclick="switchTab('translate', this)"><span class="tab-num">02</span><span>Translate</span></button>
-    <button class="tab" data-tab="viewer" onclick="switchTab('viewer', this)"><span class="tab-num">03</span><span>Reader</span></button>
-    <button class="tab" data-tab="glossary" onclick="switchTab('glossary', this)"><span class="tab-num">04</span><span>Glossary</span></button>
-  </nav>
-  <button class="ghost small quit-btn" onclick="quitApp()" title="Stop the local server">Quit</button>
-</header>
-
-<main>
-  <div id="update-banner" class="update-banner hidden">
-    <span id="update-banner-text"></span>
-    <div class="update-banner-actions">
-      <button class="small primary" onclick="enableRefreshFromBanner()">Enable Re-download Metadata</button>
-      <button class="small ghost" onclick="dismissUpdateBanner()">Dismiss</button>
-    </div>
-  </div>
-
-  <div class="workspace-bar panel">
+  <div class="brand"><svg aria-hidden="true"><use href="#i-core"/></svg><div><strong>Chaldea Archive</strong><small>FGO Quote Parser · v2.1</small></div></div>
+  <span class="pill" id="header-status">Ready</span>
+  <div class="workspace-bar">
     <div class="workspace-primary">
       <label class="field field-region">Region
         <select id="region" onchange="onRegionChange()"></select>
       </label>
       <label class="check offline-check" title="Use local cache only and never contact Atlas Academy or remote translators">
-        <input type="checkbox" id="offline_mode" onchange="onOfflineToggle()" /> Offline mode (cache only)
+        <input type="checkbox" id="offline_mode" onchange="onOfflineToggle()" /> Offline mode
       </label>
-      <button class="ghost small" onclick="openCacheModal()">Cache Info</button>
-      <button class="ghost small" onclick="openPath('output_dir')">Open Output Folder</button>
+      <button class="ghost small" onclick="openPath('output_dir')"><svg aria-hidden="true"><use href="#i-folder"/></svg>Output Folder</button>
     </div>
     <details class="workspace-details" id="workspace-details">
       <summary>
@@ -59,17 +47,43 @@
         </label>
       </div>
     </details>
+    <label class="theme">Theme
+      <select id="ui-theme">
+        <option value="astral">Chaldea Astral</option>
+        <option value="gold">Grand Order Gold</option>
+        <option value="archive">Clean Archive</option>
+      </select>
+    </label>
+  </div>
+</header>
+<aside class="rail">
+  <nav class="tabs" aria-label="Workspace sections">
+    <button class="tab active" aria-current="page" data-tab="extract" onclick="switchTab('extract', this)" title="Alt + 1"><svg aria-hidden="true"><use href="#i-scan"/></svg>Extract</button>
+    <button class="tab" data-tab="translate" onclick="switchTab('translate', this)" title="Alt + 2"><svg aria-hidden="true"><use href="#i-lang"/></svg>Translate</button>
+    <button class="tab" data-tab="viewer" onclick="switchTab('viewer', this)" title="Alt + 3"><svg aria-hidden="true"><use href="#i-book"/></svg>Reader</button>
+    <button class="tab" data-tab="glossary" onclick="switchTab('glossary', this)" title="Alt + 4"><svg aria-hidden="true"><use href="#i-index"/></svg>Glossary</button>
+  </nav>
+  <button onclick="openCacheModal()"><svg aria-hidden="true"><use href="#i-cache"/></svg>Cache Info</button>
+  <button class="quit-btn" onclick="quitApp()" title="Stop the local server"><svg aria-hidden="true"><use href="#i-power"/></svg>Quit</button>
+</aside>
+<main>
+  <div id="update-banner" class="update-banner hidden">
+    <span id="update-banner-text"></span>
+    <div class="update-banner-actions">
+      <button class="small primary" onclick="enableRefreshFromBanner()">Enable Re-download Metadata</button>
+      <button class="small ghost" onclick="dismissUpdateBanner()">Dismiss</button>
+    </div>
   </div>
 
   <!-- TAB 1: EXTRACT -->
   <section id="tab-extract" class="tab-panel">
-    <div class="grid-2 extract-grid">
-      <div class="stack">
+    <div class="extract-grid">
+      <div class="registry">
         <div class="panel panel-primary">
           <div class="panel-head">
             <div>
-              <span class="eyebrow">Character lookup</span>
-              <h3>Find Characters</h3>
+              <span class="eyebrow">01 / Extract</span>
+              <h3>Character registry</h3>
             </div>
             <span class="hint" id="search-msg">Search servants or NPC figure IDs (works across languages)</span>
           </div>
@@ -78,7 +92,8 @@
             <button class="subtab" id="sub-figures" onclick="setSearchMode('figures')">Find NPC / Figure ID</button>
           </div>
           <div class="row search-row">
-            <input type="text" id="search-q" placeholder="e.g. Morgan, Olga, 4000100..." onkeydown="if(event.key==='Enter') doSearch()" />
+            <svg aria-hidden="true"><use href="#i-search"/></svg>
+            <input type="text" id="search-q" aria-label="Search characters (/)" placeholder="e.g. Morgan, Olga, 4000100..." onkeydown="if(event.key==='Enter') doSearch()" />
             <button class="primary" onclick="doSearch()">Search</button>
           </div>
           <div class="table-wrap">
@@ -89,10 +104,9 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel roster">
           <div class="panel-head">
             <div>
-              <span class="eyebrow">Run roster</span>
               <h3>Selected Servants <span class="count-pill" id="selected-count">0</span></h3>
             </div>
             <button class="small ghost" onclick="clearSelected()">Clear all</button>
@@ -104,12 +118,40 @@
         </div>
       </div>
 
-      <div class="stack">
+      <div class="configuration">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">Presets</span>
+              <h3>Profiles <span id="profile-unsaved-hint" class="badge-unsaved hidden">* Unsaved changes</span></h3>
+            </div>
+            <button class="small ghost" onclick="openPath('profiles_dir')">Folder</button>
+          </div>
+          <div class="row profile-row">
+            <select id="profile-select" aria-label="Saved profile"></select>
+            <button class="small" onclick="loadProfile()">Load</button>
+            <button class="small primary" id="btn-profile-save" onclick="saveProfile()">Save</button>
+            <button class="small ghost" onclick="newProfile()">+ New</button>
+            <button class="small danger" id="btn-profile-delete" onclick="deleteProfile()">Delete</button>
+          </div>
+          <div class="hint" id="loaded-profile">No profile loaded</div>
+
+          <details class="batch-box" id="batch-details">
+            <summary>Batch Run Saved Profiles</summary>
+            <div class="hint" style="margin-top:4px">Run multiple saved profiles sequentially using the active Region and Translate settings.</div>
+            <div class="batch-list" id="batch-list"></div>
+            <div class="row">
+              <button class="small ghost" onclick="selectAllBatch(true)">Select All</button>
+              <button class="small ghost" onclick="selectAllBatch(false)">Clear</button>
+              <button class="small primary" id="btn-batch-run" onclick="runBatch()">▶ Batch Run Selected</button>
+            </div>
+          </details>
+        </div>
         <div class="panel">
           <div class="panel-head">
             <div>
               <span class="eyebrow">Capture</span>
-              <h3>Options</h3>
+              <h3>Dialogue &amp; voices</h3>
             </div>
           </div>
           <div class="option-grid">
@@ -126,7 +168,7 @@
               <span id="catchup-label">Merge JP-only scripts (auto-translated to English)</span>
             </label>
             <div class="hint" style="margin-top:4px">
-              Keeps all official <b id="catchup-reg">NA</b> lines as your base, then appends &amp; translates only newer JP scripts not yet released on this server. Uses the engine/keys from the <b>Translate</b> tab.
+              Keeps all official <b id="catchup-reg">NA</b> lines as your base, then appends &amp; translates only newer JP scripts not yet released on this server. Uses the engine/keys from the <b>Translate</b> workspace.
             </div>
           </div>
 
@@ -177,71 +219,33 @@
           </div>
         </details>
 
-        <div class="panel">
-          <div class="panel-head">
-            <div>
-              <span class="eyebrow">Presets</span>
-              <h3>Profiles <span id="profile-unsaved-hint" class="badge-unsaved hidden">* Unsaved changes</span></h3>
-            </div>
-            <button class="small ghost" onclick="openPath('profiles_dir')">Folder</button>
-          </div>
-          <div class="row profile-row">
-            <select id="profile-select" style="flex:1"></select>
-            <button class="small" onclick="loadProfile()">Load</button>
-            <button class="small primary" id="btn-profile-save" onclick="saveProfile()">Save</button>
-            <button class="small ghost" onclick="newProfile()">+ New</button>
-            <button class="small danger" id="btn-profile-delete" onclick="deleteProfile()">Delete</button>
-          </div>
-          <div class="hint" id="loaded-profile">No profile loaded</div>
-
-          <details class="batch-box" id="batch-details">
-            <summary>Batch Run Saved Profiles</summary>
-            <div class="hint" style="margin-top:4px">Run multiple saved profiles sequentially using the active Region and Translate tab settings.</div>
-            <div class="batch-list" id="batch-list"></div>
-            <div class="row">
-              <button class="small ghost" onclick="selectAllBatch(true)">Select All</button>
-              <button class="small ghost" onclick="selectAllBatch(false)">Clear</button>
-              <button class="small primary" id="btn-batch-run" onclick="runBatch()">▶ Batch Run Selected</button>
-            </div>
-          </details>
-        </div>
-
-        <div class="panel run-panel">
-          <div class="panel-head">
-            <div>
-              <span class="eyebrow">Output</span>
-              <h3>Output &amp; Run</h3>
-            </div>
-          </div>
-          <div class="row">
-            <input type="text" id="out_file" placeholder="output/character_NA.txt" />
-          </div>
-          <div class="row run-actions">
-            <button class="primary run-btn" id="btn-run" onclick="runExtraction()">▶ Run Extraction</button>
-            <button class="danger" id="btn-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
-          </div>
-          <div class="result-actions">
-            <span class="field-label">Open results:</span>
-            <button class="small ghost" onclick="viewSibling('')">Quotes</button>
-            <button class="small ghost" onclick="viewSibling('_review')">Review</button>
-            <button class="small ghost" onclick="viewSibling('_report')">Report</button>
-            <button class="small ghost" onclick="viewSibling('_voices')">Voices</button>
-          </div>
-          <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
-          <div class="hint progress-text" id="progress-text">Ready.</div>
-        </div>
       </div>
     </div>
+    <div class="run-panel">
+      <label>Output file<input type="text" id="out_file" placeholder="output/character_NA.txt" /></label>
+      <div class="result-actions">
+        <span class="field-label">Open results:</span>
+        <button class="small ghost" onclick="viewSibling('')">Quotes</button>
+        <button class="small ghost" onclick="viewSibling('_review')">Review</button>
+        <button class="small ghost" onclick="viewSibling('_report')">Report</button>
+        <button class="small ghost" onclick="viewSibling('_voices')">Voices</button>
+      </div>
+      <div class="row run-actions">
+        <button class="danger" id="btn-cancel" onclick="cancelJob()" disabled>Cancel</button>
+        <button class="primary run-btn" id="btn-run" onclick="runExtraction()">Run Extraction <kbd>Ctrl ↵</kbd></button>
+      </div>
+      <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
+      <div class="hint progress-text" id="progress-text">Ready.</div>
+    </div>
   </section>
-
 
   <!-- TAB 2: TRANSLATE -->
   <section id="tab-translate" class="hidden tab-panel">
     <div class="panel panel-primary">
       <div class="panel-head">
         <div>
-          <span class="eyebrow">Translation studio</span>
-          <h3>Translate a Quote File</h3>
+          <span class="eyebrow">02 / Translate</span>
+          <h3>Translation studio</h3>
         </div>
         <span class="hint">The selected engine and keys also power JP catch-up during extraction.</span>
       </div>
@@ -308,8 +312,8 @@
 
       <div class="run-bar">
         <div class="row run-actions">
-          <button class="primary run-btn" id="btn-tr-run" onclick="runTranslate()">🌐 Start Translation</button>
-          <button class="danger" id="btn-tr-cancel" onclick="cancelJob()" disabled>■ Cancel</button>
+          <button class="primary run-btn" id="btn-tr-run" onclick="runTranslate()">Start Translation <kbd>Ctrl ↵</kbd></button>
+          <button class="danger" id="btn-tr-cancel" onclick="cancelJob()" disabled>Cancel</button>
           <button class="ghost" onclick="openLastTranslated()">Open Translated File</button>
         </div>
         <div class="progress-wrap"><div class="progress-bar" id="tr-progress-bar"></div></div>
@@ -322,31 +326,26 @@
   <!-- TAB 3: VIEWER -->
   <section id="tab-viewer" class="hidden tab-panel">
     <div class="panel panel-primary reader-panel">
-      <div class="panel-head">
-        <div>
-          <span class="eyebrow">Archive reader</span>
-          <h3>Read &amp; Search Files</h3>
-        </div>
-        <span class="hint" id="viewer-meta">Select a file below</span>
-      </div>
       <div class="row reader-top-row">
-        <select id="viewer-select" style="flex:1;min-width:220px" onchange="loadViewerFile(this.value)"></select>
-        <select id="viewer-chapter" class="hidden" style="max-width:290px" onchange="jumpToViewerChapter(this.value)" title="Jump to a ## Chapter / Event section"></select>
-        <input type="text" id="viewer-filter" style="max-width:240px" placeholder="Filter lines..." oninput="onViewerFilterInput()" />
+        <h3>Reader</h3>
+        <select id="viewer-select" aria-label="Archive file" onchange="loadViewerFile(this.value)"></select>
+        <span class="hint" id="viewer-meta">Select a file</span>
+        <select id="viewer-chapter" class="hidden" aria-label="Jump to chapter" onchange="jumpToViewerChapter(this.value)" title="Jump to a ## Chapter / Event section"></select>
+        <input type="text" id="viewer-filter" aria-label="Filter lines (/)" placeholder="Filter lines…  /" oninput="onViewerFilterInput()" />
       </div>
       <div class="row viewer-toolbar">
         <div class="seg-toggle hidden" id="viewer-mode-toggle">
-          <button class="small active" id="btn-mode-rich" onclick="setViewerMode('rich')">Rich Reader</button>
-          <button class="small" id="btn-mode-raw" onclick="setViewerMode('raw')">Raw Text</button>
-          <button class="small" id="btn-mode-scene" onclick="setViewerMode('scene')">Scene Mode</button>
-          <button class="small" id="btn-mode-compare" onclick="setViewerMode('compare')">Compare</button>
+          <button class="small active" aria-pressed="true" id="btn-mode-rich" onclick="setViewerMode('rich')">Rich Reader</button>
+          <button class="small" aria-pressed="false" id="btn-mode-raw" onclick="setViewerMode('raw')">Raw Text</button>
+          <button class="small" aria-pressed="false" id="btn-mode-scene" onclick="setViewerMode('scene')">Scene Mode</button>
+          <button class="small" aria-pressed="false" id="btn-mode-compare" onclick="setViewerMode('compare')">Compare</button>
         </div>
-        <button class="small ghost hidden" id="btn-quote-card" onclick="ReaderExtras.openQuoteCard()" title="Render the selected quote as a PNG card">🖼 Quote Card</button>
-        <button class="small ghost hidden" id="btn-profile-lore" onclick="ResearchExtras.openLore()">Profile Lore</button>
-        <button class="small ghost hidden" id="btn-research-pack" onclick="ResearchExtras.openPack()">Research Pack</button>
-        <button class="small primary" id="btn-viewer-translate" onclick="translateCurrentViewerFile()" title="Open this file in the Translate tab">🌐 Translate This File</button>
+        <button class="small ghost hidden" id="btn-quote-card" onclick="ReaderExtras.openQuoteCard()" title="Render the selected quote as a PNG card"><svg aria-hidden="true"><use href="#i-card"/></svg>Quote Card</button>
+        <button class="small ghost hidden" id="btn-profile-lore" onclick="ResearchExtras.openLore()"><svg aria-hidden="true"><use href="#i-book"/></svg>Profile Lore</button>
+        <button class="small ghost hidden" id="btn-research-pack" onclick="ResearchExtras.openPack()"><svg aria-hidden="true"><use href="#i-pack"/></svg>Research Pack</button>
+        <button class="small ghost" id="btn-viewer-translate" onclick="translateCurrentViewerFile()" title="Open this file in the Translate workspace"><svg aria-hidden="true"><use href="#i-lang"/></svg>Translate</button>
         <details class="export-menu" id="export-menu">
-          <summary class="button-like small">Export ▾</summary>
+          <summary class="button-like small">Export</summary>
           <div class="export-menu-list">
             <button class="small ghost" onclick="exportViewer('json')">JSON</button>
             <button class="small ghost" onclick="exportViewer('csv')">CSV</button>
@@ -362,29 +361,31 @@
         <span>Interactive Report Inspector active — click <b>+ Force ID</b> or <b>+ Exclude</b> on any figure ID to update your Extract settings.</span>
         <button class="small primary" onclick="switchTab('extract', document.querySelector('[data-tab=extract]'))">Go to Extract →</button>
       </div>
-      <div id="rich-hint-bar" class="rich-hint-bar hidden">
-        <span>Click a quote to select it for <b>Quote Card</b>; click any <b>[Speaker]</b> pill to pre-fill a Glossary override.</span>
-        <span class="hint" id="rich-page-info"></span>
+      <div class="reader-insights">
+        <div id="rich-hint-bar" class="rich-hint-bar hidden">
+          <span>Click a quote to select it for <b>Quote Card</b>; click any <b>[Speaker]</b> pill to pre-fill a Glossary override.</span>
+          <span class="hint" id="rich-page-info"></span>
+        </div>
+        <div id="research-filters" class="research-filters hidden" role="group" aria-label="Attribution and translation filters">
+          <span class="hint">Evidence:</span>
+          <button class="small active" data-attribution="all" aria-pressed="true">All</button>
+          <button class="small" data-attribution="on-screen" aria-pressed="false">On-screen only</button>
+          <button class="small" data-attribution="offscreen" aria-pressed="false">Offscreen</button>
+          <button class="small" data-attribution="machine" aria-pressed="false">Machine-translated</button>
+        </div>
+        <details class="analytics-drawer hidden" id="analytics-details">
+          <summary>
+            <span class="summary-title">Analytics</span>
+            <span class="hint" id="analytics-summary">Open for file insights</span>
+          </summary>
+          <div class="analytics-body" id="analytics-body"></div>
+        </details>
       </div>
-      <div id="research-filters" class="research-filters hidden" role="group" aria-label="Attribution and translation filters">
-        <span class="hint">Evidence:</span>
-        <button class="small active" data-attribution="all" aria-pressed="true">All</button>
-        <button class="small" data-attribution="on-screen" aria-pressed="false">On-screen only</button>
-        <button class="small" data-attribution="offscreen" aria-pressed="false">Offscreen</button>
-        <button class="small" data-attribution="machine" aria-pressed="false">Machine-translated</button>
-      </div>
-      <details class="analytics-drawer hidden" id="analytics-details">
-        <summary>
-          <span class="summary-title">Analytics</span>
-          <span class="hint" id="analytics-summary">Open for file insights</span>
-        </summary>
-        <div class="analytics-body" id="analytics-body"></div>
-      </details>
       <div id="viewer-empty" class="empty-state">
         <div class="empty-mark">読</div>
         <div>
           <strong>Choose a file to begin reading</strong>
-          <p>Output files from extraction and translation appear in the selector above. Rich Reader paginates large files and keeps chapter navigation close.</p>
+          <p>Output files from extraction and translation appear in the file selector. Rich Reader paginates large files and keeps chapter navigation close.</p>
         </div>
       </div>
       <pre class="viewer hidden" id="viewer-box"></pre>
@@ -393,18 +394,27 @@
       <div class="report-viewer hidden" id="report-viewer"></div>
       <div id="scene-viewer" class="scene-viewer hidden">
         <div class="vn-stage">
-          <div class="vn-backdrop" aria-hidden="true"></div>
+          <div class="vn-backdrop" aria-hidden="true">
+            <svg viewBox="-360 -360 720 720">
+              <circle r="352"/><circle r="336" stroke-dasharray="1 7" stroke-width="9"/>
+              <circle r="316"/><circle r="252" stroke-dasharray="180 18" stroke-width="3"/>
+              <path d="M0-352 305 176H-305Z M0 352 305-176H-305Z M-352 0H352M0-352V352"/>
+              <path d="M0-316 316 0 0 316-316 0Z M-223-223H223V223H-223Z"/>
+            </svg>
+          </div>
           <div class="vn-topline">
             <span class="chapter-pill" id="scene-chapter">Story</span>
             <span class="vn-counter" id="scene-counter">0 / 0</span>
           </div>
-          <div class="vn-portrait-wrap">
-            <img id="scene-portrait-img" class="vn-portrait hidden" alt="" />
-            <div id="scene-monogram" class="vn-monogram" aria-hidden="true">?</div>
+          <div class="vn-orbit">
+            <div class="vn-portrait-wrap">
+              <img id="scene-portrait-img" class="vn-portrait hidden" alt="" />
+              <div id="scene-monogram" class="vn-monogram" aria-hidden="true">?</div>
+            </div>
           </div>
           <div class="vn-dialogue">
             <div class="vn-nameplate"><span id="scene-speaker">Narration</span><span id="scene-voice-tag" class="vn-voice-tag hidden"></span></div>
-            <div class="vn-text" id="scene-text"></div>
+            <div class="vn-text" id="scene-text" tabindex="0"></div>
           </div>
         </div>
         <div id="scene-voice-slot">
@@ -436,12 +446,12 @@
             <button class="small primary" id="scene-next" onclick="ReaderExtras.stepScene(1)">Next →</button>
             <button class="small ghost hidden" id="scene-context" type="button">Context</button>
           </div>
+          <div class="hint scene-hint">← / → or Space to step · Quote Card to save</div>
           <div class="scene-toggles">
             <button class="small ghost toggle-btn" id="scene-typewriter" onclick="ReaderExtras.toggleTypewriter()" aria-pressed="false">Typewriter</button>
             <button class="small ghost toggle-btn" id="scene-autoplay" onclick="ReaderExtras.toggleAutoplay()" aria-pressed="false">Auto-play</button>
           </div>
         </div>
-        <div class="hint scene-hint">Use ← / → or Space to step. Click Quote Card to render the current line as a PNG.</div>
       </div>
       <div id="compare-viewer" class="compare-viewer hidden">
         <div class="compare-toolbar">
@@ -474,8 +484,8 @@
     <div class="panel panel-primary">
       <div class="panel-head">
         <div>
-          <span class="eyebrow">Name memory</span>
-          <h3>3-Layer Translation Glossary</h3>
+          <span class="eyebrow">04 / Glossary</span>
+          <h3>Translation glossary</h3>
         </div>
         <span class="hint" id="glossary-stats">Auto-built from cached Atlas Servant &amp; Cross-Region Figure IDs + custom glossary.json</span>
       </div>
@@ -498,49 +508,53 @@
         <button class="small ghost" onclick="openPath('glossary_file')">Open glossary.json</button>
       </div>
 
-      <div class="subpanel glossary-add">
-        <div class="subpanel-head">
-          <span class="eyebrow">Custom override</span>
-          <h4>Add or override a name</h4>
+      <div class="dictionary">
+        <div class="subpanel glossary-add">
+          <div class="subpanel-head">
+            <span class="eyebrow">Custom override</span>
+            <h4>Add or override a name</h4>
+          </div>
+          <div class="row glossary-add-row">
+            <label class="field">Source term
+              <input type="text" id="gl-src" placeholder="e.g. アルトリア or オルガマリー" />
+            </label>
+            <label class="field">Preferred translation
+              <input type="text" id="gl-dst" placeholder="e.g. Artoria or Olga Marie" onkeydown="if(event.key==='Enter') addGlossaryEntry()" />
+            </label>
+            <label class="field field-narrow">Applies To
+              <select id="gl-scope">
+                <option value="lang">Selected target language</option>
+                <option value="*">All languages (*)</option>
+              </select>
+            </label>
+            <button class="primary" onclick="addGlossaryEntry()">+ Save Override</button>
+          </div>
+          <div class="hint">Saved to <code>glossary.json</code>; custom entries always take highest priority.</div>
         </div>
-        <div class="row glossary-add-row">
-          <label class="field">Source Term (e.g. アルトリア or オルガマリー)
-            <input type="text" id="gl-src" placeholder="Exact speaker or term" />
-          </label>
-          <label class="field">Preferred Translation (e.g. Artoria or Olga Marie)
-            <input type="text" id="gl-dst" placeholder="Target name" onkeydown="if(event.key==='Enter') addGlossaryEntry()" />
-          </label>
-          <label class="field field-narrow">Applies To
-            <select id="gl-scope">
-              <option value="lang">Selected target language</option>
-              <option value="*">All languages (*)</option>
-            </select>
-          </label>
-          <button class="primary" onclick="addGlossaryEntry()">+ Save Override</button>
-        </div>
-        <div class="hint">Saved to <code>glossary.json</code>; custom entries always take highest priority.</div>
-      </div>
 
-      <div class="table-wrap tall glossary-table">
-        <table>
-          <thead>
-            <tr>
-              <th style="width:34%">Source Term</th>
-              <th style="width:34%">Translation</th>
-              <th style="width:18%">Layer / Origin</th>
-              <th style="width:14%"></th>
-            </tr>
-          </thead>
-          <tbody id="gl-body"></tbody>
-        </table>
+        <div class="dictionary-entries">
+          <div class="table-wrap tall glossary-table">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:34%">Source Term</th>
+                  <th style="width:34%">Translation</th>
+                  <th style="width:18%">Layer / Origin</th>
+                  <th style="width:14%"></th>
+                </tr>
+              </thead>
+              <tbody id="gl-body"></tbody>
+            </table>
+          </div>
+          <div class="hint" id="gl-footer"></div>
+        </div>
       </div>
-      <div class="hint" id="gl-footer" style="margin-top:6px"></div>
     </div>
   </section>
 
 
   <!-- Shared Activity Log -->
-  <details class="panel log-dock" id="log-dock" open>
+  <details class="log-dock" id="log-dock" open>
     <summary class="log-summary">
       <span class="log-title"><span class="log-dot" id="log-status-dot" aria-hidden="true"></span> Activity Log</span>
       <span class="log-summary-meta">
@@ -600,9 +614,10 @@
     </div>
     <div class="quote-card-layout">
       <div class="quote-card-preview">
-        <canvas id="quote-card-canvas" width="1080" height="1350"></canvas>
+        <canvas aria-label="Quote card preview" id="quote-card-canvas" width="1080" height="1350"></canvas>
       </div>
       <div class="quote-card-side">
+        <span class="eyebrow">PNG · 1080 × 1350</span>
         <label class="field">Card Theme
           <select id="quote-card-theme" onchange="ReaderExtras.renderQuoteCard()">
             <option value="chaldea">Chaldea Gold</option>
@@ -629,6 +644,7 @@
     <button class="small ghost" onclick="this.closest('dialog').close()" autofocus>Close</button>
   </div>
   <div id="pack-options">
+    <h3>Source material</h3>
     <div class="pack-grid">
       <label class="check"><input type="checkbox" id="pack-story" checked /> Story on-screen · slot / talk</label>
       <label class="check"><input type="checkbox" id="pack-offscreen" /> Story offscreen</label>
@@ -639,6 +655,7 @@
       <label class="check"><input type="checkbox" id="pack-machine" /> Include machine-translated</label>
       <label class="check"><input type="checkbox" id="pack-master" /> {Master} → {{user}} in examples</label>
     </div>
+    <h3>Sampling &amp; output</h3>
     <div class="pack-grid">
       <label>Selection<select id="pack-mode"><option value="representative">Representative sample</option><option value="all">All matching</option></select></label>
       <label>Dialogue character budget<input type="number" id="pack-budget" min="1" max="10000000" step="1" value="24000" required /></label>
@@ -652,9 +669,12 @@
       <option value="zip">Evidence Pack (.zip) · previews Markdown</option>
     </select></label>
   </div>
-  <div id="pack-counts" role="status"></div>
-  <details><summary>Style Digest · before sampling</summary><div id="pack-digest" class="hint"></div></details>
-  <pre id="pack-preview" tabindex="0" aria-label="Export preview"></pre>
+  <div class="pack-document">
+    <h3>Live preview</h3>
+    <div id="pack-counts" role="status"></div>
+    <details><summary>Style Digest · before sampling</summary><div id="pack-digest" class="hint"></div></details>
+    <pre id="pack-preview" tabindex="0" aria-label="Export preview"></pre>
+  </div>
   <div class="context-controls">
     <span id="pack-status" class="hint" role="status"></span>
     <button id="pack-copy" class="small ghost" disabled>Copy Preview</button>
