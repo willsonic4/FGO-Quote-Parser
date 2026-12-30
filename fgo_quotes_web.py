@@ -11,9 +11,10 @@ import re
 import subprocess
 import sys
 import threading
+import traceback
 import unicodedata
 import webbrowser
-from collections import defaultdict
+from collections import Counter, defaultdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,7 +25,17 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 os.chdir(HERE)
 
-import fgo_quotes  # noqa: E402
+def _log_startup_error():
+    with (HERE / "server_error.log").open("a", encoding="utf-8") as handle:
+        traceback.print_exc(file=handle)
+
+
+try:
+    import fgo_quotes  # noqa: E402
+except BaseException:
+    if __name__ == "__main__":
+        _log_startup_error()
+    raise
 
 SETTINGS_FILE = HERE / "gui_settings.json"
 OUTPUT_DIR = HERE / "output"
@@ -39,6 +50,8 @@ STATIC_FILES = {
     "/pass2_extras.js": ("pass2_extras.js", "application/javascript; charset=utf-8"),
 }
 
+_SETTINGS_LOCK = threading.Lock()
+_GLOSSARY_EDIT_LOCK = threading.Lock()
 MAX_JSON_BODY = 2 * 1024 * 1024
 _TRANSLATION_COUNT_CACHE: Dict[str, Tuple[int, int, int]] = {}
 
@@ -120,19 +133,17 @@ def save_settings(
     out_file: Optional[str] = None,
     offline: Optional[bool] = None,
 ) -> dict:
-    cur = load_settings()
-    if region is not None and region in fgo_quotes.REGIONS:
-        cur["region"] = region
-    if cache_dir is not None:
-        cur["cache_dir"] = cache_dir
-    if out_file is not None:
-        cur["out_file"] = out_file
-    if offline is not None:
-        cur["offline"] = bool(offline)
-    try:
+    with _SETTINGS_LOCK:
+        cur = load_settings()
+        if region is not None and region in fgo_quotes.REGIONS:
+            cur["region"] = region
+        if cache_dir is not None:
+            cur["cache_dir"] = cache_dir
+        if out_file is not None:
+            cur["out_file"] = out_file
+        if offline is not None:
+            cur["offline"] = bool(offline)
         fgo_quotes._atomic_write_json(SETTINGS_FILE, cur, indent=2)
-    except Exception:  # noqa: BLE001
-        pass
     return cur
 
 
@@ -276,96 +287,73 @@ def _build_preflight(
     forced_ids = set(chara_ids)
     excluded_ids = set(exclude_chara_ids)
     selected_aliases: set = set()
-    allowed_ids = set(forced_ids)
-
-    nice_by_id: Dict[str, dict] = {}
-    if isinstance(nice_servants, list):
-        nice_by_id = {
-            str(rec.get("id")): rec
-            for rec in nice_servants
-            if isinstance(rec, dict) and "id" in rec
-        }
-    else:
-        warnings.append("nice_servant.json is not cached; figure ownership checks are limited.")
-
-    for sid in sorted(selected_ids):
-        record = nice_by_id.get(sid)
-        if not record:
+    allowed = {}
+    dropped = {}
+    variant_tags = set()
+    records = nice_servants if isinstance(nice_servants, list) else []
+    nice_by_id = {str(r["id"]): r for r in records if isinstance(r, dict) and "id" in r}
+    if not nice_by_id:
+        warnings.append("Missing nice_servant.json; figure ownership checks are limited.")
+    figure_owners = fgo_quotes.build_servant_figure_ownership(records)
+    for sid in servant_ids:
+        record = _load_local_json(exports / f"servant_{sid}.json") or nice_by_id.get(sid)
+        if not isinstance(record, dict):
+            warnings.append(f"Missing cached {region} servant record for {sid}.")
             continue
+        variant_tags.update(fgo_quotes._variant_tags(record.get("name", "")))
+        variant_tags.update(fgo_quotes._variant_tags(record.get("className", "")))
         for fid, origin in fgo_quotes.servant_figure_ids(record).items():
             if story_figures == "none" and fgo_quotes.is_story_origin(origin):
-                continue
-            allowed_ids.add(str(fid))
-        for name in fgo_quotes.servant_names(record):
-            key = fgo_quotes.normalize_name(name, False)
-            if key and not fgo_quotes.is_masked_name(key) and key not in fgo_quotes.GENERIC_NAMES:
-                selected_aliases.add(key)
+                dropped[fid] = origin
+            else:
+                allowed.setdefault(fid, origin)
+        selected_aliases.update(fgo_quotes.normalize_name(n, False) for n in fgo_quotes.servant_names(record))
 
-    allowed_ids -= excluded_ids
-    excluded_names_norm = {
-        fgo_quotes.normalize_name(name, False) for name in exclude_names if str(name).strip()
-    }
-    user_aliases = {
-        fgo_quotes.normalize_name(name, False) for name in aliases if str(name).strip()
-    }
-    effective_aliases = (selected_aliases | user_aliases) - excluded_names_norm
-    for fid in allowed_ids:
-        for pair in figure_index.get(fid, []) or []:
-            if isinstance(pair, (list, tuple)) and pair:
-                raw_name = str(pair[0])
-                if _is_noise_figure_name(raw_name):
-                    continue
-                key = fgo_quotes.normalize_name(raw_name, False)
-                if key:
-                    effective_aliases.add(key)
-
-    name_to_ids: Dict[str, set] = defaultdict(set)
-    candidate_scripts = 0
+    fgo_quotes.apply_figure_overrides(allowed, dropped, forced_ids, excluded_ids)
+    excluded_names_norm = {fgo_quotes.normalize_name(n, False) for n in exclude_names}
+    user_aliases = {fgo_quotes.normalize_name(n, False) for n in aliases}
+    # Use the same binding counts as extraction (figure_index can be truncated).
+    name_to_ids = defaultdict(Counter)
+    id_to_names = defaultdict(Counter)
+    scripts = []
     for entry in script_index.values():
         if not isinstance(entry, dict):
             continue
-        c_ids = set()
+        ids = set()
         for pair in entry.get("c") or []:
             if not isinstance(pair, (list, tuple)) or len(pair) < 2:
                 continue
-            cid = str(pair[0])
-            c_ids.add(cid)
-            key = fgo_quotes.normalize_name(str(pair[1]), False)
-            if key and not fgo_quotes.is_masked_name(key):
-                name_to_ids[key].add(cid)
-        speaker_keys = {
-            fgo_quotes.normalize_name(s, False)
-            for s in (entry.get("s") or [])
-            if isinstance(s, str) and s.strip()
-        }
-        if (c_ids & allowed_ids) or (speaker_keys & effective_aliases):
-            candidate_scripts += 1
+            cid, name = str(pair[0]), str(pair[1] or "")
+            ids.add(cid)
+            name_to_ids[fgo_quotes.normalize_name(name, False)][cid] += 1
+            id_to_names[cid][name] += 1
+        scripts.append((ids, entry.get("s") or []))
 
-
-    ambiguous = []
-    for alias in sorted(effective_aliases):
-        ids = sorted(name_to_ids.get(alias, set()))
-        if len(ids) > 1:
-            ambiguous.append({
-                "alias": alias,
-                "figure_ids": ids,
-                "selected": sorted(set(ids) & allowed_ids),
-            })
+    figure_mode = bool(selected_ids or forced_ids)
+    if figure_mode:
+        effective_aliases, _, ambiguous_aliases = fgo_quotes.resolve_identity(
+            allowed, excluded_ids, dropped, figure_owners, selected_ids, forced_ids,
+            id_to_names, name_to_ids, user_aliases, selected_aliases, excluded_names_norm,
+            variant_tags, story_figures,
+        )
+    else:
+        effective_aliases = user_aliases - excluded_names_norm
+        ambiguous_aliases = {}
+    allowed_ids = set(allowed)
+    relevant_ids = allowed_ids | excluded_ids
+    relevant_names = effective_aliases | excluded_names_norm
+    candidate_scripts = sum(
+        1 for ids, speakers in scripts
+        if not figure_mode or ids & relevant_ids or any(sp.casefold() in relevant_names for sp in speakers if sp)
+    )
+    ambiguous = [
+        {"alias": name, "figure_ids": sorted(name_to_ids[name]),
+         "selected": sorted(set(name_to_ids[name]) & allowed_ids)}
+        for name in sorted(ambiguous_aliases)
+    ]
     ambiguous.sort(key=lambda row: (-len(row["figure_ids"]), row["alias"]))
 
-    figure_owners: Dict[str, set] = defaultdict(set)
-    if isinstance(nice_servants, list):
-        for record in nice_servants:
-            if not isinstance(record, dict) or "id" not in record:
-                continue
-            owner = str(record["id"])
-            for fid, origin in fgo_quotes.servant_figure_ids(record).items():
-                if not fgo_quotes.is_story_origin(origin):
-                    figure_owners[str(fid)].add(owner)
-
-    seen_fids = set()
-    for ids in name_to_ids.values():
-        seen_fids |= ids
+    seen_fids = set(id_to_names)
     conflicts = []
     for fid, owners in figure_owners.items():
         if fid in allowed_ids or fid not in seen_fids or (owners & selected_ids):
@@ -398,7 +386,7 @@ def _build_preflight(
         region_ids = {row["id"] for row in region_rows}
         jp_by_id = {row["id"]: row for row in jp_rows}
         for sid in sorted(selected_ids):
-            if sid not in region_ids and sid in jp_by_id:
+            if region_rows and sid not in region_ids and sid in jp_by_id:
                 jp_only.append({"id": sid, "name": jp_by_id[sid]["name"]})
         if not region_rows:
             warnings.append(f"No cached basic_servant.json for {region}.")
@@ -419,6 +407,7 @@ def _build_preflight(
         "variant_conflicts": conflicts[:40],
         "jp_only_servants": jp_only,
         "warnings": warnings,
+        "incomplete": bool(warnings),
     }
 
 
@@ -593,6 +582,9 @@ class JobState:
         self.running = False
         self.job_type = ""
         self.logs: list = []
+        self.log_total = 0
+        self.job_id = 0
+        self.saved_profile = ""
         self.progress = {"current": 0, "total": 0, "stage": "Ready."}
         self.last_out = ""
         self.last_translated = ""
@@ -605,6 +597,8 @@ class JobState:
             cancel_event = threading.Event()
             self.cancel_event = cancel_event
             self.running = True
+            self.job_id += 1
+            self.saved_profile = ""
             self.job_type = job_type
             self.progress = {"current": 0, "total": 0, "stage": f"Starting {job_type}..."}
             return cancel_event
@@ -619,6 +613,7 @@ class JobState:
 
     def append_log(self, msg: str):
         with self.lock:
+            self.log_total += 1
             self.logs.append(msg)
             if len(self.logs) > 2000:
                 self.logs = self.logs[-1500:]
@@ -627,23 +622,26 @@ class JobState:
         with self.lock:
             self.progress = {"current": current, "total": total, "stage": stage}
 
-    def finish(self, stage: str):
+    def finish(self, stage: str, saved_profile: str = ""):
         with self.lock:
             self.running = False
-            self.job_type = ""
+            self.saved_profile = saved_profile
             self.progress["stage"] = stage
 
     def snapshot(self, since: int = 0) -> dict:
         with self.lock:
             since = max(0, int(since or 0))
-            log_reset = since > len(self.logs)
-            logs = [] if log_reset else self.logs[since:]
+            first = self.log_total - len(self.logs)
+            log_reset = since < first or since > self.log_total
+            logs = self.logs[:] if log_reset else self.logs[since - first:]
             return {
                 "running": self.running,
                 "job_type": self.job_type,
                 "progress": dict(self.progress),
                 "logs": logs,
-                "log_total": len(self.logs),
+                "log_total": self.log_total,
+                "job_id": self.job_id,
+                "saved_profile": self.saved_profile,
                 "log_reset": log_reset,
                 "last_out": self.last_out,
                 "last_translated": self.last_translated,
@@ -651,7 +649,6 @@ class JobState:
 
 
 STATE = JobState()
-SERVER_REF: Dict[str, Optional[ThreadingHTTPServer]] = {"server": None}
 
 
 def _split_list(value: str) -> List[str]:
@@ -1041,10 +1038,21 @@ class Handler(BaseHTTPRequestHandler):
             if region not in fgo_quotes.REGIONS:
                 region = "NA"
             names = _as_name_list(body.get("names"), 500)
-            ids = _as_id_list(body.get("ids"), 500)
             wanted_names = {_norm_name(name) for name in names if name}
-            wanted_ids = set(ids)
-            rows = _servant_rows(_configured_cache_dir(), region)
+            wanted_ids = set(_as_id_list(body.get("servant_ids"), 500))
+            figure_ids = set(_as_id_list(body.get("figure_ids"), 500))
+            cache_dir = _configured_cache_dir()
+            rows = _servant_rows(cache_dir, region)
+            figure_map = {}
+            if figure_ids:
+                records = _load_local_json(Path(cache_dir) / region / "Exports" / "nice_servant.json")
+                if isinstance(records, list):
+                    owners = fgo_quotes.build_servant_figure_ownership(records, include_story=True)
+                    for fid in figure_ids:
+                        candidates = owners.get(fid, set())
+                        if len(candidates) == 1:
+                            figure_map[fid] = next(iter(candidates))
+                    wanted_ids.update(figure_map.values())
             matched = []
             seen = set()
             for row in rows:
@@ -1055,7 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
                 ) and row["id"] not in seen:
                     seen.add(row["id"])
                     matched.append(row)
-            self._send_json({"region": region, "rows": matched, "available": bool(rows)})
+            self._send_json({"region": region, "rows": matched, "figure_map": figure_map, "available": bool(rows)})
             return
 
         if parsed.path == "/api/preflight":
@@ -1129,7 +1137,7 @@ class Handler(BaseHTTPRequestHandler):
                 refresh_metadata=False if offline else bool(body.get("refresh", False)),
                 offline=offline,
                 profile=prof_slug,
-                save_profile=bool(prof_slug),
+                save_profile=bool(prof_slug and body.get("loaded_profile") == prof_raw),
                 servant_ids=servant_ids,
                 chara_ids=chara_ids,
                 exclude_chara_ids=_split_list(body.get("exclude_ids") or ""),
@@ -1158,7 +1166,12 @@ class Handler(BaseHTTPRequestHandler):
             if cancel_event is None:
                 self._send_json({"error": "A job is already running."}, status=409)
                 return
-            save_settings(region, cache_dir, out, offline)
+            job_id = STATE.job_id
+            try:
+                save_settings(region, cache_dir, out, offline)
+            except Exception:
+                STATE.finish("Error: could not save settings.")
+                raise
             STATE.set_last_out(out)
             catchup_txt = " + JP catch-up" if (config.include_jp_catchup and region != "JP") else ""
             off_txt = " [offline]" if offline else ""
@@ -1166,13 +1179,15 @@ class Handler(BaseHTTPRequestHandler):
 
             def work():
                 try:
-                    fgo_quotes.run_extraction(
+                    result = fgo_quotes.run_extraction(
                         config,
                         on_log=STATE.append_log,
                         on_progress=STATE.set_progress,
                         cancel_event=cancel_event,
                     )
-                    STATE.finish("Finished extraction.")
+                    failed = result.get("failed_scripts", 0)
+                    stage = f"Incomplete: {failed} script(s) failed." if failed else "Finished extraction."
+                    STATE.finish(stage, prof_slug if config.save_profile else "")
                 except fgo_quotes.CancelledError:
                     STATE.append_log("[app] Extraction cancelled.")
                     STATE.finish("Cancelled.")
@@ -1181,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
                     STATE.finish(f"Error: {err}")
 
             threading.Thread(target=work, daemon=True).start()
-            self._send_json({"started": True, "out": out})
+            self._send_json({"started": True, "out": out, "job_id": job_id})
             return
 
         if parsed.path == "/api/batch":
@@ -1207,7 +1222,11 @@ class Handler(BaseHTTPRequestHandler):
             if cancel_event is None:
                 self._send_json({"error": "A job is already running."}, status=409)
                 return
-            save_settings(region=region, cache_dir=cache_dir, offline=offline)
+            try:
+                save_settings(region=region, cache_dir=cache_dir, offline=offline)
+            except Exception:
+                STATE.finish("Error: could not save settings.")
+                raise
             off_txt = " [offline]" if offline else ""
             STATE.append_log(f"[batch] Starting {len(valid_profiles)} profile(s) in {region}{off_txt}: {', '.join(valid_profiles)}")
 
@@ -1259,14 +1278,15 @@ class Handler(BaseHTTPRequestHandler):
                         )
                         STATE.append_log(f"[batch {idx}/{total_p}] Running '{prof_name}' -> {out_p}")
                         try:
-                            fgo_quotes.run_extraction(
+                            result = fgo_quotes.run_extraction(
                                 cfg,
                                 on_log=STATE.append_log,
                                 on_progress=lambda c, t, st, p=prof_name, i=idx: STATE.set_progress(c, t, f"Batch {i}/{total_p} ({p}) {st}"),
                                 cancel_event=cancel_event,
                             )
                             STATE.set_last_out(out_p)
-                            ok_count += 1
+                            if not result.get("failed_scripts"):
+                                ok_count += 1
                         except fgo_quotes.CancelledError:
                             raise
                         except Exception as per_err:  # noqa: BLE001
@@ -1363,10 +1383,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             lang_key = fgo_quotes._lang_spec(target_lang)["google"]
             bucket_key = "*" if scope == "*" else lang_key
-            user_all = fgo_quotes.load_user_glossary()
-            user_all.setdefault(bucket_key, {})[src] = dst
-            fgo_quotes.save_user_glossary(user_all)
-            STATE.append_log(f"[glossary] Saved custom override ({bucket_key}): {src} -> {dst}")
+            with _GLOSSARY_EDIT_LOCK:
+                user_all = fgo_quotes.load_user_glossary()
+                user_all.setdefault(bucket_key, {})[src] = dst
+                fgo_quotes.save_user_glossary(user_all)
+                STATE.append_log(f"[glossary] Saved custom override ({bucket_key}): {src} -> {dst}")
             self._send_json(_build_glossary_payload(cache_dir, target_lang))
             return
 
@@ -1377,22 +1398,23 @@ class Handler(BaseHTTPRequestHandler):
             target_lang = (body.get("target_lang") or "en").strip() or "en"
             cache_dir = _configured_cache_dir()
             lang_key = fgo_quotes._lang_spec(target_lang)["google"]
-            user_all = fgo_quotes.load_user_glossary()
-            buckets = [scope] if scope else [lang_key, "*"]
-            removed = False
-            for bkey in buckets:
-                bucket = user_all.get(bkey)
-                if not isinstance(bucket, dict):
-                    continue
-                for k in list(bucket.keys()):
-                    if k == raw_key or unicodedata.normalize("NFKC", k).strip() == src:
-                        del bucket[k]
-                        removed = True
-                if not bucket:
-                    user_all.pop(bkey, None)
-            if removed:
-                fgo_quotes.save_user_glossary(user_all)
-                STATE.append_log(f"[glossary] Removed custom override: {src}")
+            with _GLOSSARY_EDIT_LOCK:
+                user_all = fgo_quotes.load_user_glossary()
+                buckets = [scope] if scope else [lang_key, "*"]
+                removed = False
+                for bkey in buckets:
+                    bucket = user_all.get(bkey)
+                    if not isinstance(bucket, dict):
+                        continue
+                    for k in list(bucket.keys()):
+                        if k == raw_key or unicodedata.normalize("NFKC", k).strip() == src:
+                            del bucket[k]
+                            removed = True
+                    if not bucket:
+                        user_all.pop(bkey, None)
+                if removed:
+                    fgo_quotes.save_user_glossary(user_all)
+                    STATE.append_log(f"[glossary] Removed custom override: {src}")
             self._send_json(_build_glossary_payload(cache_dir, target_lang))
             return
 
@@ -1420,10 +1442,12 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError as err:
                     self._send_json({"error": f"Could not create folder: {err}"}, status=500)
                     return
-            if resolved == fgo_quotes.GLOSSARY_FILE.resolve() and not resolved.exists():
+            if resolved == fgo_quotes.GLOSSARY_FILE.resolve():
                 try:
-                    fgo_quotes._atomic_write_text(resolved, "{}\n")
-                    STATE.append_log(f"[glossary] Created empty glossary file: {resolved}")
+                    with _GLOSSARY_EDIT_LOCK:
+                        if not resolved.exists():
+                            fgo_quotes._atomic_write_text(resolved, "{}\n")
+                            STATE.append_log(f"[glossary] Created empty glossary file: {resolved}")
                 except OSError:
                     pass
             ok = open_path(str(resolved))
@@ -1435,10 +1459,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/shutdown":
             STATE.cancel_event.set()
-            self._send_json({"bye": True})
-            srv = SERVER_REF.get("server")
-            if srv is not None:
-                threading.Thread(target=srv.shutdown, daemon=True).start()
+            # ThreadingHTTPServer runs handlers outside the serve_forever thread.
+            # A browser closing its tab during the response must not prevent Quit.
+            try:
+                self._send_json({"bye": True})
+            finally:
+                self.server.shutdown()
             return
 
         if parsed.path.startswith("/api/"):
@@ -1455,9 +1481,9 @@ def main():
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = server.server_address[1]
 
-    SERVER_REF["server"] = server
     url = f"http://127.0.0.1:{port}/"
-    print(f"FGO Quote Parser running at {url}  (press Ctrl+C or click Quit in the browser to stop)")
+    if sys.stdout is not None:
+        print(f"FGO Quote Parser running at {url}  (press Ctrl+C or click Quit in the browser to stop)")
     threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
@@ -1469,4 +1495,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        _log_startup_error()
+        raise

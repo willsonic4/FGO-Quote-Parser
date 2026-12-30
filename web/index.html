@@ -190,8 +190,9 @@
             <button class="small" onclick="loadProfile()">Load</button>
             <button class="small primary" id="btn-profile-save" onclick="saveProfile()">Save</button>
             <button class="small ghost" onclick="newProfile()">+ New</button>
-            <button class="small danger" onclick="deleteProfile()">Delete</button>
+            <button class="small danger" id="btn-profile-delete" onclick="deleteProfile()">Delete</button>
           </div>
+          <div class="hint" id="loaded-profile">No profile loaded</div>
 
           <details class="batch-box" id="batch-details">
             <summary>Batch Run Saved Profiles</summary>
@@ -418,7 +419,7 @@
             <select id="compare-speaker" onchange="Pass2Extras.onCompareSpeakerChange(this.value)"></select>
           </label>
           <label class="check inline-check compare-diff-check">
-            <input type="checkbox" id="compare-diff-only" onchange="Pass2Extras.onCompareDiffChange(this.checked)" /> Only diffs / untranslated
+            <input type="checkbox" id="compare-diff-only" onchange="Pass2Extras.onCompareDiffChange(this.checked)" /> Only differences (speaker or text)
           </label>
           <button class="small ghost" onclick="Pass2Extras.reloadCompare()">Refresh</button>
         </div>
@@ -576,6 +577,7 @@
           </select>
         </label>
         <div class="hint" id="quote-card-source"></div>
+        <div class="hint hidden" id="quote-card-overflow" role="status">This quote exceeds 15 lines. The PNG ends with an ellipsis.</div>
         <div class="row">
           <button class="primary" id="btn-card-download" onclick="ReaderExtras.downloadQuoteCard()">Download PNG</button>
           <button class="ghost" id="btn-card-copy" onclick="ReaderExtras.copyQuoteCard()">Copy Image</button>

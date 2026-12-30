@@ -25,6 +25,8 @@ A local, point-and-click browser app and v2 extraction engine for pulling Fate/G
 1. Install **Python 3.9+** (make sure "Add Python to PATH" is checked).
 2. Double-click **`RUN ME.bat`**.
    - It automatically installs `requests` if needed, starts the local server, and opens the app in your default browser.
+   - A console may appear briefly during setup. The server runs in the background with `pyw` or `pythonw` when available. If neither is available, keep the console open. Check `server_error.log` in the project folder if startup fails.
+3. Click **Quit** in the browser to stop the server. Closing the tab alone leaves it running.
 
 ### macOS / Linux (or Manual Launch)
 
@@ -39,9 +41,13 @@ python fgo_quotes_web.py
    - Pick your **Region** (`NA`, `JP`, `KR`, `TW`, `CN`).
    - Search for a Servant (or switch to **Find NPC / Figure ID** for story-only characters like Olga Marie or Romani) and click **+ Add**.
    - Adjust options (My Room / Battle voice lines, off-screen dialogue, **Group by Story Chapter / Event**, **Remove duplicate lines**, or **Merge JP-only scripts**).
-   - Save your setup under **Profiles** (or expand **Batch Run Saved Profiles** to run several at once) and click **▶ Run Extraction**.
+   - Run **Identity X-Ray** to check for ambiguous aliases, other variants and JP-only Servants before extracting. It uses local indexes; **Incomplete cache** means some checks could not run. An online extraction populates the script and figure indexes.
+   - Save your setup under **Profiles** and click **▶ Run Extraction**. Run auto-saves the loaded profile, not a different name highlighted in the dropdown. Use **Load** to switch profiles. **Batch Run Saved Profiles** runs several profiles in sequence.
 2. **Inspect, Export & Refine (`3. Read & Search Files` tab)**
    - Click **Quotes**, **Review**, **Report**, or **Voices** to inspect outputs in the paginated **Rich Reader** (or switch to **Raw Text**).
+   - **Scene Mode** steps through dialogue with portraits, voice categories and optional autoplay. Use the arrow keys to navigate. Select a quote in Rich Reader or Scene Mode and open **Quote Card** to copy or download a PNG. Cards longer than 15 wrapped lines show an ellipsis and a preview warning.
+   - **Analytics** summarizes the filtered lines by speaker and chapter, with CSV and JSON exports. Voice lines count under the Servant, not the voice category.
+   - **Compare** shows two files side by side. Pair `_jp_raw.txt` with its merged sibling to align the JP-only section, including bilingual quotes. Search either column or filter by speaker. **Only differences** hides unchanged pairs; it does not detect untranslated text.
    - Use the **Chapter / Event jump dropdown** to hop directly to any `## ` section, click any **`[Speaker]` pill** to pre-fill a custom translation override in **4. Glossary**, click **🌐 Translate This File** to send it to the translator, or export filtered lines to **JSON**, **CSV**, or **Markdown**.
    - When viewing a `*_report.txt` file, use the inline **+ Force ID** and **+ Exclude** toggles to include missed story sprites or filter out unrelated figures, then re-run.
 3. **Translate (`2. Translate` tab)**
@@ -56,7 +62,7 @@ python fgo_quotes_web.py
 
 - `fgo_quotes.py` — Core v2 extraction, caching, glossary, and translation engine (also usable directly via CLI).
 - `fgo_quotes_web.py` — Lightweight local HTTP server (Python stdlib only).
-- `web/` — Frontend browser UI (`index.html`, `style.css`, `app.js`).
+- `web/` — Browser UI (`index.html`, `style.css`, `app.js`), Scene Mode, cards and analytics (`reader_extras.js`), and Identity X-Ray and Compare (`pass2_extras.js`).
 - `profiles/` — Reusable character extraction profiles (`*.json`). (created locally, ignored by Git).
 - `RUN ME.bat` — One-click Windows launcher.
 - `glossary.json` — Optional user-created custom glossary overrides (ignored by Git; copy from `glossary.example.json`).
@@ -65,11 +71,11 @@ python fgo_quotes_web.py
 
 ## Optional CLI Usage
 
-All features are accessible from the browser app, and `fgo_quotes.py` also supports command-line runs:
+Run from the project folder. The first command creates its own profile and populates the cache; the second reuses them offline. The last command runs independently and requires internet access for uncached data and translation.
 
 ```bash
-python fgo_quotes.py --region NA --servant-id 302000 --group-chapters --deduplicate --include-chara-id --out output/altria_lancer_NA.txt
-python fgo_quotes.py --region NA --profile olga --jp-catchup --out output/olga_NA.txt
-python fgo_quotes.py --region NA --profile olga --offline --out output/olga_NA.txt
+python fgo_quotes.py --region NA --profile altria_demo --save-profile --servant-id 100100 --group-chapters --deduplicate --include-chara-id --out output/altria_demo_NA.txt
+python fgo_quotes.py --region NA --profile altria_demo --offline --out output/altria_demo_offline.txt
+python fgo_quotes.py --region NA --servant-id 800100 --jp-catchup --out output/mash_NA.txt
 ```
 

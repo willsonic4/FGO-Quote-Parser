@@ -22,7 +22,7 @@
   let cardRenderToken = 0;
   let lastCardFocus = null;
   let analyticsCache = { sig: '', data: null };
-  const faceLookup = { byName: new Map(), byId: new Map(), signature: '' };
+  const faceLookup = { byName: new Map(), servants: new Map(), figures: new Map(), token: 0 };
 
   function byId(id) {
     return document.getElementById(id);
@@ -42,72 +42,12 @@
     return Array.from(clean).slice(0, 1).join('').toUpperCase();
   }
 
-  function getFaceUrl(speaker, speakerId) {
-    const idKey = String(speakerId || '');
-    if (idKey && faceLookup.byId.has(idKey)) return faceLookup.byId.get(idKey) || '';
-    const nameKey = normalize(speaker);
-    if (nameKey && faceLookup.byName.has(nameKey)) return faceLookup.byName.get(nameKey) || '';
-    const rows = [
-      ...Object.values(S.selected || {}),
-      ...((S.searchState && S.searchState.servants && S.searchState.servants.rows) || [])
-    ];
-    const key = normalize(speaker);
-    let match = rows.find(row => normalize(row.name) === key || normalize(row.name_en) === key);
-    if (!match && speakerId && speakerId !== 'offscreen') {
-      match = rows.find(row => String(row.id) === String(speakerId));
+  function getFaceUrl(entry) {
+    if (/^\d+$/.test(entry.speakerId)) {
+      const map = entry.voiceCategory ? faceLookup.servants : faceLookup.figures;
+      return map.get(entry.speakerId) || '';
     }
-    return (match && match.face) || '';
-  }
-
-  function buildSceneEntries(lines) {
-    const entries = [];
-    const isVoices = /_voices\.txt$/i.test(S.viewerName || '');
-    let chapter = '';
-    let headerName = '';
-    let headerId = '';
-    (lines || []).forEach((line, lineIndex) => {
-      const t = line.trim();
-      if (!t) return;
-      if (t.startsWith('## ')) {
-        chapter = t.slice(3).trim();
-        return;
-      }
-      if (t.startsWith('# ')) {
-        const header = t.match(/^#\s+(.+?)\s*\|\s*class=[^|]+\|\s*id=(\d+)/);
-        if (header) {
-          headerName = header[1].trim();
-          headerId = header[2];
-        }
-        return;
-      }
-      if (t.startsWith('#')) return;
-      const parsed = parseQuoteLine(line);
-      if (parsed.kind === 'quote') {
-        if (isVoices) {
-          entries.push({
-            speaker: headerName || parsed.speaker,
-            speakerId: headerId || parsed.speakerId,
-            voiceCategory: parsed.speaker,
-            text: parsed.text,
-            chapter,
-            debug: parsed.debug,
-            lineIndex
-          });
-        } else {
-          entries.push({
-            speaker: parsed.speaker,
-            speakerId: parsed.speakerId,
-            text: parsed.text,
-            chapter,
-            debug: parsed.debug,
-            lineIndex
-          });
-        }
-      } else if (parsed.text) {
-        entries.push({ speaker: '', speakerId: '', text: parsed.text, chapter, debug: parsed.debug, narration: true, lineIndex });
-      }
-    });
-    return entries;
+    return faceLookup.byName.get(normalize(entry.speaker)) || '';
   }
 
   function clearSceneTimers() {
@@ -142,7 +82,7 @@
     const img = byId('scene-portrait-img');
     const mono = byId('scene-monogram');
     if (!img || !mono) return;
-    const faceUrl = getFaceUrl(entry.speaker, entry.speakerId);
+    const faceUrl = getFaceUrl(entry);
     mono.textContent = monogram(entry.speaker || 'Narration');
     if (!faceUrl) {
       img.classList.add('hidden');
@@ -227,14 +167,14 @@
     const lines = S.viewerFilteredLines || [];
     const filter = (byId('viewer-filter')?.value || '').trim().toLowerCase();
     const sig = `${S.viewerPath || ''}::${filter}::${lines.length}`;
-    const entries = buildSceneEntries(lines);
+    const entries = S.filteredRecords.filter(row => row.kind === 'quote' || row.kind === 'plain');
     if (sig !== scene.signature) {
       scene.signature = sig;
       scene.index = 0;
     }
     scene.entries = entries;
     if (!entries.length) {
-      clearSceneTimers();
+      stopScene();
       const textEl = byId('scene-text');
       const speakerEl = byId('scene-speaker');
       const chapterEl = byId('scene-chapter');
@@ -274,7 +214,10 @@
   }
 
   function stopScene() {
+    scene.autoplay = false;
+    finishSceneTyping();
     clearSceneTimers();
+    updateSceneToggles();
   }
 
   function jumpToChapterLine(lineIndex) {
@@ -331,37 +274,26 @@
   }
 
 
+  function onRecordsFiltered() {
+    if (selectedRichIndex !== null && !S.filteredRecords.some(row => row.lineIndex === selectedRichIndex)) {
+      selectedRichIndex = null;
+    }
+    renderAnalytics();
+  }
+
   function getCurrentQuote() {
-    if (S.viewerMode === 'scene') {
-      const entry = scene.entries[scene.index];
-      if (entry) {
-        return {
-          speaker: entry.speaker || '',
-          speakerId: entry.speakerId || '',
-          text: entry.text || '',
-          chapter: entry.chapter || ''
-        };
-      }
-    }
-    const rich = byId('rich-viewer');
-    if (rich) {
-      let node = selectedRichIndex !== null
-        ? rich.querySelector(`.rich-quote[data-line-index="${selectedRichIndex}"]`)
-        : null;
-      if (!node) node = rich.querySelector('.rich-quote');
-      if (node) {
-        return {
-          speaker: node.dataset.speaker || '',
-          speakerId: node.dataset.speakerId || '',
-          text: node.dataset.text || '',
-          chapter: node.dataset.chapter || ''
-        };
-      }
-    }
-    return null;
+    if (S.viewerMode === 'scene') return scene.entries[scene.index] || null;
+    if (S.viewerMode !== 'rich') return null;
+    return S.filteredRecords.find(row => row.lineIndex === selectedRichIndex) ||
+      S.filteredRecords.find(row => row.kind === 'quote') || null;
   }
 
   function openQuoteCard() {
+    if (S.viewerFilterTimer) {
+      clearTimeout(S.viewerFilterTimer);
+      S.viewerFilterTimer = null;
+      renderViewer();
+    }
     const quote = getCurrentQuote();
     if (!quote || !quote.text) {
       toast('Open a quote in Rich Reader or Scene Mode first.');
@@ -373,7 +305,7 @@
     if (!modal) return;
     const source = byId('quote-card-source');
     if (source) {
-      source.textContent = `${quote.speaker || 'Narration'} · ${quote.chapter || 'Story'}`;
+      source.textContent = `${quote.speaker || 'Narration'} · ${quote.chapter || 'Story'}${quote.voiceCategory ? ` / ${quote.voiceCategory}` : ''}`;
     }
     modal.classList.remove('hidden');
     renderQuoteCard();
@@ -605,12 +537,23 @@
         break;
       }
     }
+    let overflow = false;
     if (!chosen) {
       const size = 22;
       const lineHeight = 31;
       ctx.font = `500 ${size}px ${serif}`;
-      chosen = { size, lineHeight, lines: wrapCanvasText(ctx, quote.text || '', textW).slice(0, Math.floor(textH / lineHeight)) };
+      const lines = wrapCanvasText(ctx, quote.text || '', textW);
+      const limit = Math.min(15, Math.floor(textH / lineHeight));
+      overflow = lines.length > limit;
+      if (overflow) {
+        lines.length = limit;
+        const last = Array.from(lines[limit - 1].trimEnd());
+        while (last.length && ctx.measureText(last.join('') + '\u2026').width > textW) last.pop();
+        lines[limit - 1] = last.join('') + '\u2026';
+      }
+      chosen = { size, lineHeight, lines };
     }
+    byId('quote-card-overflow')?.classList.toggle('hidden', !overflow);
     ctx.fillStyle = theme.text;
     ctx.font = `500 ${chosen.size}px ${serif}`;
     ctx.textBaseline = 'top';
@@ -642,7 +585,7 @@
     const quote = cardQuote;
     const token = ++cardRenderToken;
     drawQuoteCard(canvas, quote, themeName, null);
-    const faceUrl = getFaceUrl(quote.speaker, quote.speakerId);
+    const faceUrl = getFaceUrl(quote);
     loadCardImage(faceUrl).then(img => {
       if (!img || token !== cardRenderToken || cardQuote !== quote) return;
       drawQuoteCard(canvas, quote, themeName, img);
@@ -698,32 +641,22 @@
   }
 
   function collectAnalytics() {
-    const lines = S.viewerFullLines || [];
-    const sig = `${S.viewerPath || ''}::${lines.length}::${lines[0] || ''}::${lines[lines.length - 1] || ''}`;
-    if (analyticsCache.sig === sig && analyticsCache.data) return analyticsCache.data;
+    const lines = S.filteredRecords;
+    if (analyticsCache.sig === lines) return analyticsCache.data;
     const chapters = new Map();
     const speakers = new Map();
-    let chapter = 'Uncategorized';
     let quoteCount = 0;
     let wordCount = 0;
-    lines.forEach(line => {
-      const t = line.trim();
-      if (!t) return;
-      if (t.startsWith('## ')) {
-        chapter = t.slice(3).trim() || 'Uncategorized';
-        if (!chapters.has(chapter)) chapters.set(chapter, 0);
-        return;
-      }
-      if (t.startsWith('#')) return;
-      const parsed = parseQuoteLine(line);
-      if (parsed.kind === 'quote') {
+    lines.forEach(row => {
+      const chapter = row.chapter || 'Uncategorized';
+      if (row.kind === 'chapter' && !chapters.has(chapter)) chapters.set(chapter, 0);
+      if (row.kind !== 'quote' && row.kind !== 'plain') return;
+      wordCount += countWords(row.text);
+      if (row.kind === 'quote') {
         quoteCount += 1;
-        const name = parsed.speaker || 'Unknown';
+        const name = row.speaker || 'Unknown';
         speakers.set(name, (speakers.get(name) || 0) + 1);
         chapters.set(chapter, (chapters.get(chapter) || 0) + 1);
-        wordCount += countWords(parsed.text);
-      } else if (parsed.text) {
-        wordCount += countWords(parsed.text);
       }
     });
     const chapterRows = [...chapters.entries()]
@@ -740,7 +673,7 @@
       chapters: chapterRows,
       speakers: speakerRows
     };
-    analyticsCache = { sig, data };
+    analyticsCache = { sig: lines, data };
     return data;
   }
 
@@ -833,60 +766,48 @@
   }
 
 
-  function collectFaceLookupKeys() {
-    const isVoices = /_voices\.txt$/i.test(S.viewerName || '');
-    const names = new Set();
-    const ids = new Set();
-    (S.viewerFullLines || []).forEach(line => {
-      const t = line.trim();
-      if (!t) return;
-      if (t.startsWith('# ') && !t.startsWith('## ')) {
-        const header = t.match(/^#\s+(.+?)\s*\|\s*class=[^|]+\|\s*id=(\d+)/);
-        if (header) {
-          names.add(header[1].trim());
-          ids.add(header[2]);
-        }
-        return;
-      }
-      if (isVoices || t.startsWith('#')) return;
-      const parsed = parseQuoteLine(line);
-      if (parsed.kind === 'quote') {
-        if (parsed.speaker) names.add(parsed.speaker);
-        if (/^\d+$/.test(parsed.speakerId || '')) ids.add(parsed.speakerId);
-      }
-    });
-    Object.values(S.selected || {}).forEach(row => {
-      if (row.name) names.add(row.name);
-      if (row.name_en) names.add(row.name_en);
-      if (row.id) ids.add(String(row.id));
-    });
-    return { names: [...names], ids: [...ids] };
+  function refreshPortraits() {
+    const entry = scene.entries[scene.index];
+    if (S.viewerMode === 'scene' && entry) updateScenePortrait(entry);
+    if (cardQuote && !byId('quote-card-modal')?.classList.contains('hidden')) renderQuoteCard();
   }
 
   async function refreshFaceLookup() {
-    const region = byId('region')?.value || 'NA';
-    const sig = `${S.viewerPath || ''}::${region}::${(S.viewerFullLines || []).length}`;
-    if (faceLookup.signature === sig) return;
-    faceLookup.signature = sig;
+    const token = ++faceLookup.token;
     faceLookup.byName.clear();
-    faceLookup.byId.clear();
-    const { names, ids } = collectFaceLookupKeys();
-    if (!names.length && !ids.length) return;
+    faceLookup.servants.clear();
+    faceLookup.figures.clear();
+    refreshPortraits();
+    const region = byId('region')?.value || 'NA';
+    const names = new Set();
+    const servants = new Set();
+    const figures = new Set();
+    S.viewerRecords.forEach(row => {
+      if (row.kind !== 'quote') return;
+      if (/^\d+$/.test(row.speakerId)) {
+        (row.voiceCategory ? servants : figures).add(row.speakerId);
+      } else if (row.speaker) names.add(row.speaker);
+    });
+    if (!names.size && !servants.size && !figures.size) return;
     try {
-      const res = await api('/api/face-lookup', { region, names, ids });
-      if (faceLookup.signature !== sig) return;
+      const res = await api('/api/face-lookup', {
+        region, names: [...names], servant_ids: [...servants], figure_ids: [...figures]
+      });
+      if (token !== faceLookup.token) return;
       (res.rows || []).forEach(row => {
         const face = row.face || '';
-        if (!face) return;
-        if (row.id) faceLookup.byId.set(String(row.id), face);
+        faceLookup.servants.set(String(row.id), face);
         [row.name, row.name_en].forEach(name => {
           const key = normalize(name);
-          if (key) faceLookup.byName.set(key, face);
+          if (!key) return;
+          const previous = faceLookup.byName.get(key);
+          faceLookup.byName.set(key, previous === undefined || previous === face ? face : '');
         });
       });
-      if (S.viewerMode === 'scene' && scene.entries.length) renderSceneEntry();
-      const cardModal = byId('quote-card-modal');
-      if (cardModal && !cardModal.classList.contains('hidden') && cardQuote) renderQuoteCard();
+      Object.entries(res.figure_map || {}).forEach(([fid, sid]) => {
+        faceLookup.figures.set(fid, faceLookup.servants.get(String(sid)) || '');
+      });
+      refreshPortraits();
     } catch (_) {
       // Lookup is best-effort; monogram fallback remains.
     }
@@ -894,10 +815,7 @@
 
   function onFileChanged() {
     selectedRichIndex = null;
-    analyticsCache = { sig: '', data: null };
-    faceLookup.signature = '';
     refreshFaceLookup();
-    renderAnalytics();
   }
 
   function init() {
@@ -982,6 +900,8 @@
     downloadQuoteCard,
     copyQuoteCard,
     exportAnalytics,
+    onRecordsFiltered,
+    refreshFaceLookup,
     onFileChanged
   };
 })();
