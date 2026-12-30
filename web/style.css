@@ -32,6 +32,27 @@
   --muted: #c5b7ac; --accent: #f0c678; --ink: #241907; --gold: #ffdd98;
   --sky: #49283b; --violet: #c2cbff;
 }
+:root[data-theme="avalon"] {
+  --canvas: #071411; --rail: #0b1c18; --surface: #112721; --raised: #1a342d;
+  --well: #0c1e1b; --line: #29493e; --edge: #507768; --text: #eefaf2;
+  --muted: #afc9bf; --accent: #84ebbd; --ink: #09281d; --gold: #ffcd98;
+  --positive: #c0e88c; --danger: #ff9fa5; --warn: #ffda7e; --violet: #cbbaff;
+  --sky: #174335;
+}
+:root[data-theme="fuyuki"] {
+  --canvas: #120e11; --rail: #1a1418; --surface: #261d21; --raised: #37282c;
+  --well: #1e171b; --line: #50363b; --edge: #80575a; --text: #fff2ec;
+  --muted: #d4bcb9; --accent: #ff997c; --ink: #33110b; --gold: #9ddcff;
+  --positive: #87e4c2; --danger: #ff94bb; --warn: #ffd27f; --violet: #cfb6ff;
+  --sky: #54222a;
+}
+:root[data-theme="moon-cell"] {
+  --canvas: #08080b; --rail: #101015; --surface: #19191f; --raised: #25252f;
+  --well: #111116; --line: #373542; --edge: #656078; --text: #f5f3ff;
+  --muted: #bdb9d0; --accent: #c5a5ff; --ink: #200e38; --gold: #82ede2;
+  --positive: #a7e5a2; --danger: #ff97ad; --warn: #ffcb87; --violet: #a2caff;
+  --sky: #302445;
+}
 :root[data-theme="archive"] {
   color-scheme: light;
   --canvas: #edf1f5; --rail: #e3eaf1; --surface: #fff; --raised: #eff5f9;
@@ -39,6 +60,22 @@
   --muted: #41566c; --accent: #07556c; --ink: #fff; --gold: #704b0c;
   --positive: #07583e; --danger: #9c1f3b; --warn: #7e430a; --violet: #563991;
   --sky: #c4e3f6; --shadow: 0 16px 50px #203d5a29;
+}
+:root[data-theme="sakura"] {
+  color-scheme: light;
+  --canvas: #fcf3f6; --rail: #f6e8ee; --surface: #fffdfd; --raised: #f8edf2;
+  --well: #fff7fa; --line: #e8d4de; --edge: #b992a7; --text: #32202e;
+  --muted: #634859; --accent: #87204f; --ink: #fff; --gold: #075550;
+  --positive: #2f5d24; --danger: #a0142b; --warn: #804008; --violet: #5d388d;
+  --sky: #fad8e4; --shadow: 0 16px 50px #67244024;
+}
+:root[data-theme="camelot"] {
+  color-scheme: light;
+  --canvas: #f5f1e6; --rail: #ece9dc; --surface: #fffef7; --raised: #f3f0e3;
+  --well: #fbf9f0; --line: #dbd8c5; --edge: #aaa78d; --text: #202d2b;
+  --muted: #46564f; --accent: #164f42; --ink: #fff; --gold: #833231;
+  --positive: #3f5b13; --danger: #9d1738; --warn: #784209; --violet: #553d92;
+  --sky: #d6e6d6; --shadow: 0 16px 50px #333b2526;
 }
 /* Resolve translucent layers on the same element as the active palette. */
 :root {

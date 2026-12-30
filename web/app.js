@@ -176,7 +176,7 @@ function faceImg(url, cls) {
 function initTheme() {
   const select = document.getElementById('ui-theme');
   const apply = value => {
-    select.value = ['astral', 'gold', 'archive'].includes(value) ? value : 'astral';
+    select.value = Array.from(select.options).some(option => option.value === value) ? value : 'astral';
     document.documentElement.dataset.theme = select.value;
   };
   let saved;
