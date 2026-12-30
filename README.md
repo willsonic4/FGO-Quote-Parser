@@ -79,3 +79,11 @@ python fgo_quotes.py --region NA --profile altria_demo --offline --out output/al
 python fgo_quotes.py --region NA --servant-id 800100 --jp-catchup --out output/mash_NA.txt
 ```
 
+<img width="2537" height="1232" alt="image" src="https://github.com/user-attachments/assets/c77df3ee-29aa-4193-b3f3-6c12b958d372" />
+
+<img width="2557" height="1236" alt="image" src="https://github.com/user-attachments/assets/3a2fec47-8db6-40b5-8ea3-9e60e6b5f329" />
+
+<img width="2540" height="1237" alt="image" src="https://github.com/user-attachments/assets/41fc73b7-709b-4aca-953a-db82471c0055" />
+
+<img width="2535" height="1231" alt="image" src="https://github.com/user-attachments/assets/51c61cda-6266-4683-9682-e348df59999e" />
+
