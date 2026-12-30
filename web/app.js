@@ -64,6 +64,7 @@ const S = {
   viewerVisibleText: '',
   viewerPath: '',
   viewerName: '',
+  viewerRequest: 0,
   viewerMode: 'rich',
   viewerPageLimit: VIEWER_PAGE_SIZE,
   viewerFilterTimer: null,
@@ -173,7 +174,12 @@ function faceImg(url, cls) {
 }
 
 function switchTab(name, btn) {
-  if (name !== 'viewer') window.ReaderExtras?.stopScene();
+  if (name !== 'viewer') {
+    window.ReaderExtras?.stopScene();
+    window.ResearchExtras?.stopVoice();
+  } else {
+    window.ResearchExtras?.checkVoice();
+  }
   S.activeTab = name;
   ['extract', 'translate', 'viewer', 'glossary'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
@@ -206,6 +212,7 @@ function updateWorkspaceBadge() {
 
 function applyOfflineUI() {
   const off = isOffline();
+  window.ResearchExtras?.updateCacheButton();
   const refEl = document.getElementById('refresh');
   const refWrap = document.getElementById('refresh-wrap');
   if (refEl) {
@@ -224,6 +231,7 @@ function applyOfflineUI() {
 }
 
 async function onOfflineToggle() {
+  window.ResearchExtras?.stopVoice();
   applyOfflineUI();
   const off = isOffline();
   try {
@@ -235,6 +243,7 @@ async function onOfflineToggle() {
   } catch (err) {
     document.getElementById('offline_mode').checked = !off;
     applyOfflineUI();
+    window.ResearchExtras?.checkVoice();
     toast(`Could not save offline setting: ${err.message}`);
     return;
   }
@@ -323,6 +332,7 @@ function updateCatchupUI() {
 }
 
 function workspaceChanged() {
+  window.ResearchExtras?.checkVoice();
   window.Pass2Extras?.invalidatePreflight();
   window.ReaderExtras?.refreshFaceLookup();
 }
@@ -797,6 +807,7 @@ function startJobRequest() {
 
 function setRunButtonsBusy(running) {
   S.isRunning = !!running;
+  window.ResearchExtras?.updateCacheButton();
   S.lastProgressLabel = running ? 'Starting...' : 'Ready';
   ['btn-run', 'btn-batch-run', 'btn-tr-run', 'offline_mode', 'btn-profile-save', 'btn-profile-delete'].forEach(id => {
     const el = document.getElementById(id);
@@ -939,9 +950,15 @@ function openLastTranslated() {
 }
 
 async function loadViewerFile(path) {
+  window.ResearchExtras?.stopVoice();
+  const request = ++S.viewerRequest;
   if (!path) return;
   try {
-    const res = await api(`/api/file?path=${encodeURIComponent(path)}`);
+    const [res, archive] = await Promise.all([
+      api(`/api/file?path=${encodeURIComponent(path)}`),
+      window.ResearchExtras?.loadArchive(path),
+    ]);
+    if (request !== S.viewerRequest) return;
     S.viewerPath = res.path;
     S.viewerName = res.name || '';
     clearTimeout(S.viewerFilterTimer);
@@ -949,6 +966,7 @@ async function loadViewerFile(path) {
     const rawContent = res.content || '';
     S.viewerFullLines = rawContent === '' ? [] : rawContent.replace(/\r?\n$/, '').split('\n');
     S.viewerRecords = parseViewerRecords(S.viewerFullLines, S.viewerName);
+    window.ResearchExtras?.setArchive(archive, res.txt_sha256);
     S.viewerPageLimit = VIEWER_PAGE_SIZE;
     document.getElementById('viewer-meta').textContent = `${res.name} — ${res.line_count} lines (${(res.char_count / 1000).toFixed(1)}k chars)`;
     const sel = document.getElementById('viewer-select');
@@ -956,7 +974,7 @@ async function loadViewerFile(path) {
     renderViewer();
     window.ReaderExtras?.onFileChanged?.();
     window.Pass2Extras?.onPrimaryFileChanged?.();
-  } catch (err) { toast(err.message); }
+  } catch (err) { if (request === S.viewerRequest) toast(err.message); }
 }
 
 function onViewerFilterInput() {
@@ -1162,6 +1180,7 @@ function closeExportMenu() {
 }
 
 function renderViewer() {
+  window.ResearchExtras?.resetPlayer();
   const q = document.getElementById('viewer-filter').value.trim().toLowerCase();
   const isReport = S.viewerName.toLowerCase().endsWith('_report.txt');
   const preBox = document.getElementById('viewer-box');
@@ -1195,7 +1214,8 @@ function renderViewer() {
     return;
   }
 
-  S.filteredRecords = q ? S.viewerRecords.filter(row => row.line.toLowerCase().includes(q)) : S.viewerRecords;
+  const sourceRecords = q ? S.viewerRecords.filter(row => row.line.toLowerCase().includes(q)) : S.viewerRecords;
+  S.filteredRecords = window.ResearchExtras?.filterRecords(sourceRecords) ?? sourceRecords;
   if (isReport) {
     updateChapterDropdown([], true);
     const annotated = parseReportLines(S.viewerFullLines);
@@ -1238,7 +1258,7 @@ function renderViewer() {
     return;
   }
 
-  const lines = q ? S.filteredRecords.map(row => row.line) : S.viewerFullLines;
+  const lines = S.filteredRecords === S.viewerRecords ? S.viewerFullLines : S.filteredRecords.map(row => row.line);
   S.viewerFilteredLines = lines;
   S.viewerVisibleText = lines.join('\n');
   updateChapterDropdown(lines, S.viewerMode === 'compare');
@@ -1324,7 +1344,7 @@ function renderViewer() {
       const idPill = parsed.speakerId
         ? `<button type="button" class="speaker-id-pill${parsed.speakerId === 'offscreen' ? ' offscreen' : ''}" data-chara-id="${esc(parsed.speakerId)}" title="Character/Figure ID: ${esc(parsed.speakerId)} (click to copy)">[${esc(parsed.speakerId)}]</button>`
         : '';
-      return `<div class="rich-quote" data-line-index="${parsed.lineIndex}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(parsed.chapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}${parsed.voiceCategory ? `<span class="hint">${esc(parsed.voiceCategory)}</span>` : ''}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span></div>`;
+      return `<div class="rich-quote" data-line-index="${parsed.lineIndex}" data-speaker="${esc(parsed.speaker)}" data-speaker-id="${esc(parsed.speakerId)}" data-chapter="${esc(parsed.chapter)}" data-text="${esc(parsed.text)}"><button type="button" class="speaker-pill" data-speaker="${esc(parsed.speaker)}" title="Click to override '${esc(parsed.speaker)}' in Glossary">${esc(parsed.speaker)}</button>${idPill}${parsed.voiceCategory ? `<span class="hint">${esc(parsed.voiceCategory)}</span>` : ''}<span class="rich-text">${esc(parsed.text)}${parsed.debug ? `<span class="rich-debug">${esc(parsed.debug)}</span>` : ''}</span>${window.ResearchExtras?.contextButton?.(parsed) || ''}</div>`;
     }
     return `<div class="rich-plain">${esc(line)}</div>`;
   });
@@ -1696,6 +1716,7 @@ function renderCacheStats(stats) {
         <td>${(info.scripts_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.scripts_bytes)})</span></td>
         <td>${(info.exports_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.exports_bytes)})</span></td>
         <td>${(info.faces_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.faces_bytes)})</span></td>
+        <td>${(info.voices_count || 0).toLocaleString()} <span class="hint">(${formatBytes(info.voices_bytes)})</span></td>
         <td class="hint">${esc(badges)}${info.last_updated ? `<br/>Updated: ${esc(formatTimestamp(info.last_updated))}` : ''}</td>
         <td><b>${formatBytes(info.total_bytes)}</b></td>
       </tr>`;
@@ -1714,7 +1735,7 @@ function renderCacheStats(stats) {
     <div class="table-wrap" style="max-height:240px;margin-bottom:10px">
       <table>
         <thead>
-          <tr><th>Region</th><th>Scripts</th><th>Exports</th><th>Faces</th><th>Metadata</th><th>Size</th></tr>
+          <tr><th>Region</th><th>Scripts</th><th>Exports</th><th>Faces</th><th>Voices</th><th>Metadata</th><th>Size</th></tr>
         </thead>
         <tbody>${regionRows}</tbody>
       </table>
@@ -1724,6 +1745,7 @@ function renderCacheStats(stats) {
   `;
   const clearBtn = document.getElementById('btn-clear-tr-cache');
   if (clearBtn) clearBtn.disabled = !(tr.file_count > 0);
+  document.getElementById('btn-clear-voices').disabled = !Object.values(regions).some(info => info.voices_count);
 }
 
 async function refreshCacheStats() {
@@ -1773,8 +1795,36 @@ async function clearTranslationCache() {
   }
 }
 
+async function clearVoiceCache() {
+  if (!confirm('Clear all cached voice clips? Scripts, faces, metadata and translations will be kept.')) return;
+  window.ResearchExtras?.stopVoice();
+  try {
+    const res = await api('/api/cache/clear-voices', {});
+    renderCacheStats(res.stats);
+    window.ResearchExtras?.checkVoice();
+    toast(`Cleared ${res.cleared_files} voice clip(s).`);
+  } catch (err) { toast(err.message); }
+}
+
+let tabConnection, pollTimer;
+function connectTab() {
+  if (!tabConnection && window.EventSource) tabConnection = new EventSource('/api/tab');
+}
+function disconnectTab() {
+  window.ResearchExtras?.stopVoice();
+  tabConnection?.close();
+  tabConnection = null;
+}
+
 async function quitApp() {
-  try { await api('/api/shutdown', {}); } catch (_) {}
+  window.ResearchExtras?.stopVoice();
+  try { await api('/api/shutdown', {}); }
+  catch (err) { toast(`Could not confirm shutdown: ${err.message}`); return; }
+  clearInterval(pollTimer);
+  window.removeEventListener('pageshow', connectTab);
+  window.removeEventListener('pagehide', disconnectTab);
+  window.ResearchExtras?.resetPlayer();
+  disconnectTab();
   document.body.innerHTML = '<div style="padding:40px;text-align:center;color:#93a0b8"><h2>FGO Quote Parser stopped.</h2><p>You can close this browser tab.</p></div>';
 }
 
@@ -1805,6 +1855,7 @@ async function pollStatus() {
       : st.progress.stage;
 
     setRunButtonsBusy(st.running);
+    window.ResearchExtras?.cacheProgress(st);
     S.lastProgressLabel = label || 'Ready';
     updateHeaderPill();
     updateLogSummary();
@@ -1900,6 +1951,7 @@ function bindInteractiveListeners() {
   });
 
   document.addEventListener('keydown', ev => {
+    if (document.querySelector('dialog[open]')) return;
     const modal = document.getElementById('cache-modal');
     const modalOpen = modal && !modal.classList.contains('hidden');
     if (ev.key === 'Escape') {
@@ -1952,6 +2004,9 @@ function bindInteractiveListeners() {
 }
 
 async function init() {
+  connectTab();
+  window.addEventListener('pagehide', disconnectTab);
+  window.addEventListener('pageshow', connectTab);
   const data = await api('/api/init');
   S.outputDir = data.output_dir;
   S.profilesDir = data.profiles_dir;
@@ -1981,6 +2036,7 @@ async function init() {
   bindInteractiveListeners();
   window.ReaderExtras?.init?.();
   window.Pass2Extras?.init?.();
+  window.ResearchExtras?.init();
   updateCatchupUI();
   fillProfileList(data.profiles, '');
   fillOutputLists(data.output_files);
@@ -1993,7 +2049,7 @@ async function init() {
     checkUpdates();
   }
   pollStatus();
-  setInterval(pollStatus, 700);
+  pollTimer = setInterval(pollStatus, 700);
 }
 
 init();

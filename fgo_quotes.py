@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+import quote_archive as archive
+
 try:
     import requests
     from requests.adapters import HTTPAdapter
@@ -320,7 +322,7 @@ class DialogueLine:
     confidence: str = "none"
 
 
-def parse_script(text: str) -> List[DialogueLine]:
+def parse_script(text: str, boundaries: Optional[dict] = None) -> List[DialogueLine]:
     entries: List[DialogueLine] = []
     bindings: Dict[str, Tuple[str, str]] = {}
     active_slot: Optional[str] = None
@@ -389,6 +391,13 @@ def parse_script(text: str) -> List[DialogueLine]:
         if line == "[k]":
             flush()
             continue
+        # Context annotations must not flush or renumber the v2.0 parser's dialogue.
+        if boundaries is not None and (line.startswith(QMARK) or re.match(
+                r"^\[(?:branch|label|choice|select|jump)(?:\s|\])", line, re.I)):
+            position = index + int(bool(buffer))
+            boundaries.setdefault(position, []).append({
+                "kind": "boundary", "text": line,
+            })
         if line.startswith(QMARK):
             continue
         if speaker is not None:
@@ -1475,15 +1484,23 @@ def iter_loaded_scripts(
 # Output helpers
 # ---------------------------------------------------------------------------
 
+def _write_output(path: Path, text: str, evidence: Optional[dict]) -> None:
+    _atomic_write_text(path, text)
+    if evidence is not None and path.suffix.lower() == ".txt":
+        evidence["manifest"]["txt_sha256"] = archive.fingerprint(text.encode("utf-8"))
+        _atomic_write_json(archive.companion(path), evidence)
+
+
 def write_lines(
     lines: List[str],
     filename: Optional[str],
     what: str = "lines",
     log_fn: LogFn = log,
+    evidence: Optional[dict] = None,
 ) -> None:
     output = "\n".join(lines) if lines else "(no matching lines found)"
     if filename:
-        _atomic_write_text(Path(filename), output + "\n")
+        _write_output(Path(filename), output + "\n", evidence)
         log_fn(f"Wrote {len(lines)} {what} to {filename}")
     elif sys.stdout is not None:
         print(output)
@@ -1546,6 +1563,8 @@ def voice_lines_for_servant(
     include_battle: bool = True,
     log_fn: LogFn = log,
     offline: bool = False,
+    voice_records: Optional[List[dict]] = None,
+    line_offset: int = 0,
 ) -> List[str]:
     record = load_servant_record(
         region, servant_id, cache_dir, refresh, lore=True, log_fn=log_fn, offline=offline
@@ -1556,7 +1575,8 @@ def voice_lines_for_servant(
 
     rows: List[str] = [f"# {servant_label(record)}"]
     count = 0
-    seen_text: Set[str] = set()
+    seen_text: Dict[str, int] = {}
+    performances = []
 
     for group in profile.get("voices", []) or []:
         if not isinstance(group, dict):
@@ -1597,9 +1617,24 @@ def voice_lines_for_servant(
             text = clean_text(subtitle) if subtitle else clean_text(
                 " ".join(p for p in text_parts if isinstance(p, str))
             )
+            if voice_records is not None:
+                # Preserve distinct performances even when they share one TXT row.
+                assets = [url for url in (voice.get("audioAssets") or [])
+                          if isinstance(url, str) and _is_allowed_static_url(url)
+                          and not any(c in url for c in "?#@\\")]
+                performances.append({
+                    "region": region, "servant_id": str(servant_id), "servant_name": record.get("name"),
+                    "voice_group": group_type, "voice_prefix": prefix, "form_label": form_label,
+                    "category": clean_text(str(title)) or group_type, "subtitle": subtitle,
+                    "original_text": clean_text(" ".join(p for p in text_parts if isinstance(p, str))) or text,
+                    "text": text, "translation_origin": archive.origin(region),
+                    "audio_assets": assets, "delay": voice.get("delay") or [],
+                    "conds": voice.get("conds") or [], "play_conds": voice.get("playConds") or [],
+                    "line_index": seen_text.get(text, line_offset + len(rows) + 2 + len(section)) if text else None,
+                })
             if not text or text in seen_text:
                 continue
-            seen_text.add(text)
+            seen_text[text] = line_offset + len(rows) + 2 + len(section)
             section.append(f"[{clean_text(str(title)) or group_type}] {text}")
 
         if section:
@@ -1611,6 +1646,8 @@ def voice_lines_for_servant(
             rows.extend(section)
             count += len(section)
 
+    if voice_records is not None:
+        voice_records.extend(performances)
     log_fn(f"[voices] {count} voice lines for servant {servant_id}.")
     return rows
 
@@ -1784,6 +1821,7 @@ def translate_lines_list(
     on_progress: Optional[ProgressFn] = None,
     cancel_event: Optional[threading.Event] = None,
     offline: bool = False,
+    translation_map: Optional[dict] = None,
 ) -> Tuple[List[str], int]:
     """Translate quote/voice/chapter-header lines using the dynamic 3-layer glossary + local cache."""
     spec = _lang_spec(target_lang)
@@ -1959,7 +1997,7 @@ def translate_lines_list(
         return trans_cache.get(spk, spk)
 
     out_lines: List[str] = []
-    for kind, spk, spk_id, body, extra in parsed_rows:
+    for source_index, (kind, spk, spk_id, body, extra) in enumerate(parsed_rows):
         if kind == "raw":
             out_lines.append(body)
         elif kind == "voice_header":
@@ -1982,6 +2020,10 @@ def translate_lines_list(
         elif kind == "quote":
             tr_spk = resolve_speaker(spk) if translate_speakers else spk
             tr_body = trans_cache.get(body, body) if body else ""
+            if translation_map is not None:
+                # Cache misses retain source provenance, even in a bilingual file.
+                translation_map[source_index] = (len(out_lines), len(out_lines) + int(bilingual),
+                                                 tr_body, bool(body and body in trans_cache))
             id_tag = f" [{spk_id}]" if spk_id else ""
             if bilingual:
                 out_lines.append(f"[{spk}]{id_tag} {body}{extra}")
@@ -2024,10 +2066,14 @@ def translate_quote_file(
 
     lang_tag = slugify(_lang_spec(target_lang)["google"])
     out_path = Path(output_path) if output_path else Path(sibling_file(str(src_path), f"_{lang_tag}") or f"{src_path}_{lang_tag}.txt")
-    raw_lines = src_path.read_text(encoding="utf-8").splitlines()
+    source = src_path.read_bytes()
+    raw_lines = source.decode("utf-8").splitlines()
+    evidence = archive.verified(src_path, source) if src_path.suffix.lower() == ".txt" else None
+    translation_map = {}
 
     out_lines, done_new = translate_lines_list(
         raw_lines=raw_lines,
+        translation_map=translation_map if evidence else None,
         engine=engine,
         cache_dir=cache_dir,
         target_lang=target_lang,
@@ -2043,7 +2089,10 @@ def translate_quote_file(
     )
 
     _check_cancel(cancel_event)
-    _atomic_write_text(out_path, "\n".join(out_lines) + "\n")
+    if evidence:
+        key = "voices" if evidence["manifest"]["kind"] == "voices" else "story"
+        evidence[key] = archive.translated(evidence[key], translation_map)
+    _write_output(out_path, "\n".join(out_lines) + "\n", evidence)
     on_log(f"[translate] Saved translated file to {out_path}")
     return {"out": str(out_path), "translated_new": done_new, "total_lines": len(raw_lines)}
 
@@ -2494,7 +2543,7 @@ def _extract_single_region(
     if not urls:
         raise RuntimeError(f"No script URLs were selected for {region}.")
 
-    chapter_map = build_script_chapter_map(war_data) if (config.group_by_chapter and war_data) else {}
+    chapter_map = build_script_chapter_map(war_data) if war_data else {}
     all_script_ids = {script_id_from_url(u) for u in urls}
     on_log(f"[{region} selection] {len(urls)} scripts selected.")
 
@@ -2743,6 +2792,15 @@ def _extract_single_region(
         return line
 
     # Render confirmed quotes (with optional chapter grouping and deduplication)
+    owners = build_servant_figure_ownership(nice_servants + records, include_story=True)
+
+    def evidence_row(url, entry, reason, status, line_index):
+        sid = script_id_from_url(url)
+        chapter = chapter_map.get(sid) or linked_scripts.get(url) or f"Script {sid}"
+        return archive.story_record(region, sid, chapter, entry, reason, status,
+                                    owners.get(entry.chara_id, ()), line_index)
+
+    story_records = []
     confirmed_lines: List[str] = []
     seen_dedup: Set[Tuple[str, str]] = set()
     last_chapter: Optional[str] = None
@@ -2753,6 +2811,7 @@ def _extract_single_region(
             sig = (e.speaker, e.text)
             if sig in seen_dedup:
                 dedup_skipped += 1
+                story_records.append(evidence_row(u, e, r, CONFIRMED, None))
                 continue
             seen_dedup.add(sig)
         if config.group_by_chapter:
@@ -2763,6 +2822,7 @@ def _extract_single_region(
                     confirmed_lines.append("")
                 confirmed_lines.append(f"## {chap}")
                 last_chapter = chap
+        story_records.append(evidence_row(u, e, r, CONFIRMED, len(confirmed_lines)))
         confirmed_lines.append(render(u, e, reason=r))
 
     confirmed_scripts = {url for url, _, _ in confirmed}
@@ -2774,6 +2834,7 @@ def _extract_single_region(
     else:
         review_lines = [render(u, e, reason=r) for u, e, r in review]
     rejected_lines = [render(u, e, "other figure: " + r, reason=r) for u, e, r in rejected]
+    review_records = [evidence_row(u, e, r, REVIEW, i) for i, (u, e, r) in enumerate(review)]
 
     def names_for(fid: str, limit: int = 8) -> str:
         return ", ".join(
@@ -2834,6 +2895,8 @@ def _extract_single_region(
         report += ["", "Failed downloads:"] + [f"  - {u}: {e}" for u, e in failures]
 
     voice_rows: List[str] = []
+    voice_records = []
+    voice_failed = False
     if fetch_voices and records and (config.voice_myroom or config.voice_battle):
         for rec in records:
             _check_cancel(cancel_event)
@@ -2841,6 +2904,7 @@ def _extract_single_region(
             try:
                 voice_rows.extend(voice_lines_for_servant(
                     region, sid, cache_dir, refresh,
+                    voice_records=voice_records, line_offset=len(voice_rows),
                     voice_filter=config.voice_form,
                     excluded_names=excluded_names,
                     include_myroom=config.voice_myroom,
@@ -2850,6 +2914,7 @@ def _extract_single_region(
                 ))
                 voice_rows.append("")
             except Exception as error:
+                voice_failed = True
                 on_log(f"[voices] Could not read voice lines for {sid}: {error}")
 
     return {
@@ -2865,6 +2930,10 @@ def _extract_single_region(
         "rejected_lines": rejected_lines,
         "report_lines": report,
         "voice_rows": voice_rows,
+        "voice_failed": voice_failed,
+        "story_records": story_records,
+        "review_records": review_records,
+        "voice_records": voice_records,
         "excluded_names": excluded_names,
     }
 
@@ -2887,14 +2956,16 @@ def run_extraction(
     if not has_target:
         raise ValueError("Select at least one Servant, Force figure ID, or Extra alias.")
 
+    profile = config.profile if is_valid_profile_name(config.profile) else None
     if config.list_aliases_for_id or config.list_speakers:
         urls, _w, _s = script_urls_for_all_scripts(
             config.region, config.cache_dir, False if config.offline else config.refresh_metadata,
             log_fn=on_log, offline=config.offline,
         )
         rows: Set[str] = set()
+        failures = []
         for _url, text in iter_loaded_scripts(
-            urls, config.cache_dir, config.workers,
+            urls, config.cache_dir, config.workers, failures=failures,
             log_fn=on_log, progress_fn=on_progress, cancel_event=cancel_event,
             offline=config.offline,
         ):
@@ -2905,7 +2976,8 @@ def run_extraction(
             else:
                 for entry in parse_script(text):
                     rows.add(f"- {entry.raw_speaker}")
-        write_lines(sorted(rows), config.out, "rows", log_fn=on_log)
+        write_lines(sorted(rows), config.out, "rows", log_fn=on_log,
+                    evidence=archive.build("list", profile, config.region, False, bool(failures)))
         return {"rows": len(rows)}
 
     do_jp_catchup = bool(config.include_jp_catchup and config.region != "JP")
@@ -2928,9 +3000,22 @@ def run_extraction(
     final_rejected = list(base["rejected_lines"])
     final_report = list(base["report_lines"])
     final_voices = list(base["voice_rows"])
+    story_records = base["story_records"]
+    review_records = base["review_records"]
+    voice_records = base["voice_records"]
+    voice_failed = base["voice_failed"]
     candidate_reads = base["candidate_reads"]
     failed_scripts = base["failed_scripts"]
     jp_extra_count = 0
+
+    def read_lore(region):
+        lore = []
+        for sid in config.servant_ids:
+            path = metadata_path(config.cache_dir, region, f"servant_{sid}_lore.json")
+            item = archive.cached_lore(path, region, sid)
+            if item:
+                lore.append(item)
+        return lore
 
     if do_jp_catchup:
         _check_cancel(cancel_event)
@@ -2957,9 +3042,14 @@ def run_extraction(
         jp_extra_count = jp["confirmed_count"]
         if jp_raw_quotes:
             if config.out:
-                write_lines(jp_raw_quotes, sibling_file(config.out, "_jp_raw"), "raw JP-only quotes", log_fn=on_log)
+                raw_archive = archive.build("story", profile, "JP", True, bool(jp["failed_scripts"]),
+                                            story=jp["story_records"], lore=read_lore("JP"))
+                write_lines(jp_raw_quotes, sibling_file(config.out, "_jp_raw"), "raw JP-only quotes",
+                            log_fn=on_log, evidence=raw_archive)
+            translation_map = {}
             translated_quotes, _ = translate_lines_list(
                 raw_lines=jp_raw_quotes,
+                translation_map=translation_map,
                 engine=config.translate_engine,
                 cache_dir=config.cache_dir,
                 target_lang=lang_info["code"],
@@ -2978,6 +3068,7 @@ def run_extraction(
             final_confirmed.append(
                 f"# === JP-only quotes ({jp_extra_count} lines, auto-translated to {lang_info['label']} via {config.translate_engine}) ==="
             )
+            story_records.extend(archive.translated(jp["story_records"], translation_map, len(final_confirmed)))
             final_confirmed.extend(translated_quotes)
         else:
             on_log(f"[jp-catchup] No additional JP-only quotes found beyond {config.region}.")
@@ -2986,15 +3077,19 @@ def run_extraction(
             if final_review:
                 final_review.append("")
             final_review.append(f"# === JP-only review lines ({len(jp['review_lines'])} lines, raw Japanese) ===")
+            review_records.extend(dict(row, line_index=row["line_index"] + len(final_review))
+                                  for row in jp["review_records"])
             final_review.extend(jp["review_lines"])
 
         if base["missing_servants"] and (config.voice_myroom or config.voice_battle):
             jp_voice_extra: List[str] = []
+            jp_voice_records = []
             for sid in base["missing_servants"]:
                 _check_cancel(cancel_event)
                 try:
                     jp_voice_extra.extend(voice_lines_for_servant(
                         "JP", sid, config.cache_dir, False if config.offline else config.refresh_metadata,
+                        voice_records=jp_voice_records, line_offset=len(jp_voice_extra),
                         voice_filter=config.voice_form,
                         excluded_names=base["excluded_names"],
                         include_myroom=config.voice_myroom,
@@ -3004,10 +3099,13 @@ def run_extraction(
                     ))
                     jp_voice_extra.append("")
                 except Exception as error:
+                    voice_failed = True
                     on_log(f"[voices] Could not read JP voice lines for {sid}: {error}")
             if jp_voice_extra:
+                translation_map = {}
                 tr_voices, _ = translate_lines_list(
                     raw_lines=jp_voice_extra,
+                    translation_map=translation_map,
                     engine=config.translate_engine,
                     cache_dir=config.cache_dir,
                     target_lang=lang_info["code"],
@@ -3022,6 +3120,7 @@ def run_extraction(
                     offline=config.offline,
                 )
                 final_voices.append(f"# === JP-only servant voice lines (auto-translated to {lang_info['label']}) ===")
+                voice_records.extend(archive.translated(jp_voice_records, translation_map, len(final_voices)))
                 final_voices.extend(tr_voices)
 
         final_report += ["", "=" * 68, ""] + jp["report_lines"]
@@ -3034,8 +3133,22 @@ def run_extraction(
     elif config.save_profile and base["records"]:
         name = "_".join(slugify(f"{r.get('name')}_{r.get('className')}") for r in base["records"])
         save_profile(name, profile_from_config(config, base["records"]), log_fn=on_log)
+        profile = name
 
-    write_lines(final_confirmed, config.out, "quotes", log_fn=on_log)
+    lore = read_lore(config.region)
+    if do_jp_catchup:
+        lore.extend(read_lore("JP"))
+
+    def output(lines, filename, label, kind, story=(), voices=()):
+        evidence = archive.build(kind, profile, config.region, do_jp_catchup,
+                                 bool(failed_scripts or voice_failed), story, voices,
+                                 lore if kind in ("story", "review", "voices") else ())
+        write_lines(lines, filename, label, log_fn=on_log, evidence=evidence)
+
+    # The primary archive contains the whole research set. Only confirmed rows
+    # map to its TXT; review and voice indices belong to their own companions.
+    all_story = story_records + [dict(row, line_index=None) for row in review_records]
+    output(final_confirmed, config.out, "quotes", "story", all_story, voice_records)
     if not base["figure_mode"] and not do_jp_catchup:
         on_log(f"[done] {len(final_confirmed)} quotes (alias-only mode).")
         return {"confirmed": len(final_confirmed), "failed_scripts": failed_scripts, "review": 0, "rejected": 0, "out": config.out}
@@ -3043,15 +3156,15 @@ def run_extraction(
     review_file = config.review_out or sibling_file(config.out, "_review")
     report_file = config.report or sibling_file(config.out, "_report")
     if review_file:
-        write_lines(final_review, review_file, "review lines", log_fn=on_log)
+        output(final_review, review_file, "review lines", "review", review_records)
     if config.write_rejected:
-        write_lines(final_rejected, sibling_file(config.out, "_rejected"), "rejected lines", log_fn=on_log)
+        output(final_rejected, sibling_file(config.out, "_rejected"), "rejected lines", "rejected")
     if report_file:
-        write_lines(final_report, report_file, "report lines", log_fn=on_log)
+        output(final_report, report_file, "report lines", "report")
     else:
         on_log("\n".join(final_report))
     if (config.voice_myroom or config.voice_battle) and (config.servant_ids or final_voices):
-        write_lines(final_voices, sibling_file(config.out, "_voices"), "voice rows", log_fn=on_log)
+        output(final_voices, sibling_file(config.out, "_voices"), "voice rows", "voices", voices=voice_records)
 
     jp_note = f" (+{jp_extra_count} translated JP-only)" if do_jp_catchup else ""
     on_log(f"[done] {base['confirmed_count']} {config.region} quotes{jp_note}, {len(final_review)} to review.")
